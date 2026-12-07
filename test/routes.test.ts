@@ -253,6 +253,13 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
       assert.equal((await request('/api/workflows', 'POST', { workflow: { ...draft.workflow, capability } })).status, 400);
     }
     assert.equal((await request(`/api/workflows/${workflow.id}`, 'DELETE')).status, 200);
+    const krea = await (await request('/api/presets/tpl_krea2-turbo')).json();
+    const kreaDraftRes = await request('/api/workflows/draft', 'POST', { json: krea.graph, name: 'Krea2.json' });
+    assert.equal(kreaDraftRes.status, 200);
+    const kreaDraft: WorkflowDraft = await kreaDraftRes.json();
+    assert.ok(kreaDraft.workflow.inputs.some((input) => input.type === 'aspect' && input.node === '49'));
+    assert.ok(kreaDraft.workflow.inputs.some((input) => input.id === 'megapixels' && input.type === 'number' && input.node === '49'));
+    assert.equal(kreaDraft.workflow.capability?.constraints.controls_aspect, true);
     assert.equal((await request('/api/workflows/draft', 'POST', { json: { nodes: [], links: [] } })).status, 400);
     const settings = await request('/api/settings', 'PUT', { language: 'en', commercialOnly: true });
     assert.equal(settings.status, 200);

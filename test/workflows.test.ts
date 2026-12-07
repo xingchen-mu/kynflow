@@ -5,6 +5,13 @@ import type { CustomWorkflow } from '../shared/types.ts';
 import { WorkflowFormatError, detectWorkflow, parseWorkflowJson } from '../server/workflows/custom.ts';
 import { describeCapability, matchesCapability, resolveCapability } from '../server/workflows/capability.ts';
 import { RequestError, buildWorkflow } from '../server/workflows/index.ts';
+import {
+  extractAspectRatio,
+  resolveWorkflowAspect,
+  workflowAspectChoices,
+  workflowControlsAspect,
+  workflowDefaultAspectRatio,
+} from '../shared/workflows.ts';
 
 const file = (name: string, width = 1024, height = 1024) => ({ comfyName: name, width, height });
 const nodesOf = (graph: Record<string, { class_type: string }>) => Object.values(graph).map((n) => n.class_type);
@@ -212,4 +219,257 @@ test('declarations override only author fields while constraints are recomputed'
   assert.equal(declared.constraints.min_images, 1);
   assert.equal(declared.constraints.max_images, 2);
   assert.equal(declared.constraints.controls_aspect, false);
+});
+
+test('detectWorkflow detects aspect, options, and megapixels for ResolutionSelector workflows (online and offline)', () => {
+  const krea = preset('krea2-turbo');
+  const info = {
+    ResolutionSelector: {
+      input: {
+        required: {
+          aspect_ratio: [[
+            '1:1 (Square)',
+            '2:3 (Portrait Photo)',
+            '3:2 (Photo)',
+            '3:4 (Portrait Standard)',
+            '4:3 (Standard)',
+            '9:16 (Portrait Widescreen)',
+            '16:9 (Widescreen)',
+            '21:9 (Ultrawide)',
+          ]],
+          megapixels: ['FLOAT', { default: 1, min: 0.2, max: 4, step: 0.1 }],
+          multiple: ['INT', { default: 8, min: 1, max: 64 }],
+        },
+      },
+    },
+  };
+
+  const online = detectWorkflow(krea.graph, info);
+  const aspectOnline = online.workflow.inputs.find((i) => i.type === 'aspect');
+  const mpOnline = online.workflow.inputs.find((i) => i.field === 'megapixels');
+  assert.ok(aspectOnline);
+  assert.equal(aspectOnline.node, '49');
+  assert.equal(aspectOnline.field, 'aspect_ratio');
+  assert.ok(aspectOnline.options?.includes('16:9 (Widescreen)'));
+  assert.ok(mpOnline);
+  assert.equal(mpOnline.id, 'megapixels');
+  assert.equal(mpOnline.type, 'number');
+  assert.equal(mpOnline.min, 0.2);
+  assert.equal(mpOnline.max, 4);
+  assert.equal(mpOnline.step, 0.1);
+  assert.equal(online.workflow.inputs.some((i) => i.field === 'multiple'), false);
+  assert.equal(describeCapability(online.workflow).constraints.controls_aspect, true);
+
+  const offline = detectWorkflow(krea.graph);
+  const aspectOffline = offline.workflow.inputs.find((i) => i.type === 'aspect');
+  const mpOffline = offline.workflow.inputs.find((i) => i.field === 'megapixels');
+  assert.ok(aspectOffline);
+  assert.equal(aspectOffline.options, undefined);
+  assert.ok(mpOffline);
+  assert.equal(mpOffline.id, 'megapixels');
+  assert.equal(mpOffline.type, 'number');
+  assert.equal(mpOffline.default, 1);
+  assert.equal(describeCapability(offline.workflow).constraints.controls_aspect, true);
+});
+
+test('detectWorkflow detects resolution/scale on aspect nodes, fallback megapixels, and avoids false positives', () => {
+  const fluxRef = preset('flux2-dev-ref');
+  const fluxDraft = detectWorkflow(fluxRef.graph);
+  const fluxMp = fluxDraft.workflow.inputs.find((i) => i.field === 'megapixels');
+  assert.ok(fluxMp);
+  assert.equal(fluxMp.node, '45');
+  assert.equal(fluxMp.type, 'number');
+
+  const qwenT2i = preset('qwen-image-2.1-t2i');
+  const qwenDraft = detectWorkflow(qwenT2i.graph);
+  assert.equal(qwenDraft.workflow.inputs.some((i) => i.node === '459:452' && i.field === 'resolution'), false);
+  assert.ok(qwenDraft.workflow.inputs.some((i) => i.node === '13' && i.field === 'megapixels'));
+
+  const mixedSizeAndScaler = {
+    '1': { class_type: 'EmptyLatentImage', inputs: { width: 1024, height: 1024, batch_size: 1 } },
+    '2': { class_type: 'ImageScaleToTotalPixels', inputs: { upscale_method: 'lanczos', megapixels: 1, resolution_steps: 1 } },
+    '3': { class_type: 'SaveImage', inputs: { filename_prefix: 'out', images: ['1', 0] } },
+  };
+  const mixedDraft = detectWorkflow(mixedSizeAndScaler);
+  assert.equal(mixedDraft.workflow.inputs.some((i) => i.field === 'megapixels'), false);
+
+  const customSelector = {
+    '1': {
+      class_type: 'CustomAspectNode',
+      inputs: { aspect_mode: 'crop', aspect_ratio: '16:9', resolution: '1080p', scale_factor: 1.5 },
+    },
+    '2': { class_type: 'SaveImage', inputs: { filename_prefix: 'out', images: ['1', 0] } },
+  };
+  const selectorInfo = {
+    CustomAspectNode: {
+      input: {
+        required: {
+          aspect_mode: [['crop', 'pad']],
+          aspect_ratio: [['1:1', '16:9']],
+          resolution: [['720p', '1080p']],
+          scale_factor: ['FLOAT', { default: 1.5, min: 0.5, max: 4, step: 0.25 }],
+        },
+      },
+    },
+  };
+  const customDraft = detectWorkflow(customSelector, selectorInfo);
+  assert.equal(customDraft.workflow.inputs.find((i) => i.type === 'aspect')?.field, 'aspect_ratio');
+  assert.equal(customDraft.workflow.inputs.some((i) => i.field === 'aspect_mode'), false);
+  const resInp = customDraft.workflow.inputs.find((i) => i.field === 'resolution');
+  const scaleInp = customDraft.workflow.inputs.find((i) => i.field === 'scale_factor');
+  assert.equal(resInp?.type, 'select');
+  assert.deepEqual(resInp?.options, ['720p', '1080p']);
+  assert.equal(scaleInp?.type, 'number');
+  assert.equal(scaleInp?.step, 0.25);
+});
+
+test('buildWorkflow applies aspect, megapixels, clamping, and expected size for aspect-driven presets', () => {
+  const krea = preset('krea2-turbo');
+  const built = buildWorkflow(
+    { op: 'custom', workflow: krea.id, prompt: 'a lighthouse', aspect: '16:9', params: { megapixels: 2 } },
+    { images: [], videos: [] },
+    11,
+    () => krea,
+  );
+  assert.equal(built.graph['49'].inputs.aspect_ratio, '16:9 (Widescreen)');
+  assert.equal(built.graph['49'].inputs.megapixels, 2);
+  assert.ok(Math.abs(built.expected.width / built.expected.height - 16 / 9) < 0.05);
+  assert.ok(Math.abs((built.expected.width * built.expected.height) / 2 ** 20 - 2) < 0.15);
+
+  const autoBuilt = buildWorkflow(
+    { op: 'custom', workflow: krea.id, prompt: 'a lighthouse', aspect: 'auto', params: { megapixels: '' } },
+    { images: [], videos: [] },
+    12,
+    () => krea,
+  );
+  assert.equal(autoBuilt.graph['49'].inputs.aspect_ratio, '1:1 (Square)');
+  assert.equal(autoBuilt.graph['49'].inputs.megapixels, 1);
+
+  const clampedLow = buildWorkflow(
+    { op: 'custom', workflow: krea.id, prompt: 'a lighthouse', params: { megapixels: 0.05 } },
+    { images: [], videos: [] },
+    13,
+    () => krea,
+  );
+  assert.equal(clampedLow.graph['49'].inputs.megapixels, 0.2);
+
+  const clampedHigh = buildWorkflow(
+    { op: 'custom', workflow: krea.id, prompt: 'a lighthouse', params: { megapixels: 10 } },
+    { images: [], videos: [] },
+    14,
+    () => krea,
+  );
+  assert.equal(clampedHigh.graph['49'].inputs.megapixels, 4);
+
+  const minimax = preset('minimax-h3-i2v');
+  const autoVideo = buildWorkflow(
+    { op: 'custom', workflow: minimax.id, prompt: 'camera pan', aspect: 'auto', images: ['ref'] },
+    { images: [file('ref.png', 1920, 1080)], videos: [] },
+    15,
+    () => minimax,
+  );
+  assert.equal(autoVideo.graph['115'].inputs.aspect_ratio, '16:9 (Widescreen)');
+
+  const portraitVideo = buildWorkflow(
+    { op: 'custom', workflow: minimax.id, prompt: 'camera pan', aspect: '9:16', images: ['ref'] },
+    { images: [file('ref.png', 1920, 1080)], videos: [] },
+    16,
+    () => minimax,
+  );
+  assert.equal(portraitVideo.graph['115'].inputs.aspect_ratio, '9:16 (Portrait Widescreen)');
+  assert.ok(portraitVideo.expected.height > portraitVideo.expected.width);
+});
+
+test('buildWorkflow resolves offline-imported aspect inputs with or without live object_info', () => {
+  const krea = preset('krea2-turbo');
+  const offlineKrea: CustomWorkflow = {
+    ...krea,
+    inputs: krea.inputs.map((inp) => (inp.type === 'aspect' ? { ...inp, options: undefined } : inp)),
+  };
+  const info = {
+    ResolutionSelector: {
+      input: { required: { aspect_ratio: [['1:1 (Square)', '16:9 (Widescreen)']] } },
+    },
+  };
+  const withInfo = buildWorkflow(
+    { op: 'custom', workflow: offlineKrea.id, prompt: 'sunset', aspect: '16:9' },
+    { images: [], videos: [] },
+    1,
+    () => offlineKrea,
+    info,
+  );
+  assert.equal(withInfo.graph['49'].inputs.aspect_ratio, '16:9 (Widescreen)');
+
+  const withoutInfoLabeled = buildWorkflow(
+    { op: 'custom', workflow: offlineKrea.id, prompt: 'sunset', aspect: '16:9' },
+    { images: [], videos: [] },
+    1,
+    () => offlineKrea,
+  );
+  assert.equal(withoutInfoLabeled.graph['49'].inputs.aspect_ratio, '1:1 (Square)');
+
+  const plainStringWf: CustomWorkflow = {
+    id: 'plain-aspect',
+    name: 'Plain Aspect',
+    createdAt: 0,
+    updatedAt: 0,
+    ...made('image', [
+      slot('prompt'),
+      { id: 'aspect', type: 'aspect', node: '1', field: 'aspect_ratio', label: '画面比例', default: '1:1' },
+    ]),
+    graph: { '1': { class_type: 'PlainAspect', inputs: { x: '', aspect_ratio: '1:1' } } },
+  };
+  const withoutInfoPlain = buildWorkflow(
+    { op: 'custom', workflow: plainStringWf.id, prompt: 'sunset', aspect: '16:9' },
+    { images: [], videos: [] },
+    1,
+    () => plainStringWf,
+  );
+  assert.equal(withoutInfoPlain.graph['1'].inputs.aspect_ratio, '16:9');
+});
+
+test('shared workflow aspect helpers support aspect-only, width+height, and non-size workflows', () => {
+  const aspectOnly = made('image', [
+    slot('prompt'),
+    {
+      id: 'aspect',
+      type: 'aspect',
+      node: '1',
+      field: 'aspect_ratio',
+      label: '画面比例',
+      default: '16:9 (Widescreen)',
+      options: ['1:1 (Square)', '3:4 (Portrait)', '16:9 (Widescreen)'],
+    },
+  ]);
+  const widthHeight = made('image', [
+    slot('prompt'),
+    { ...slot('width'), default: 1280 },
+    { ...slot('height'), default: 720 },
+  ]);
+  const widthOnly = made('image', [slot('prompt'), slot('width')]);
+  const noSize = made('image', [slot('prompt')]);
+
+  assert.equal(workflowControlsAspect(aspectOnly), true);
+  assert.equal(workflowControlsAspect(widthHeight), true);
+  assert.equal(workflowControlsAspect(widthOnly), false);
+  assert.equal(workflowControlsAspect(noSize), false);
+
+  assert.deepEqual(workflowAspectChoices(aspectOnly, ['1:1', '9:16']), ['1:1', '3:4', '16:9']);
+  assert.deepEqual(workflowAspectChoices(widthHeight, ['1:1', '9:16']), ['1:1', '9:16']);
+
+  assert.equal(resolveWorkflowAspect(aspectOnly, '16:9'), '16:9');
+  assert.equal(resolveWorkflowAspect(aspectOnly, '9:16'), '3:4');
+  assert.equal(resolveWorkflowAspect(aspectOnly, '16:9 (Widescreen)'), '16:9');
+  assert.equal(resolveWorkflowAspect(aspectOnly, 'auto'), 'auto');
+  assert.equal(resolveWorkflowAspect(noSize, '16:9'), 'auto');
+  assert.equal(resolveWorkflowAspect(widthHeight, '9:16'), '9:16');
+
+  assert.ok(Math.abs((workflowDefaultAspectRatio(aspectOnly) ?? 0) - 16 / 9) < 0.001);
+  assert.ok(Math.abs((workflowDefaultAspectRatio(widthHeight) ?? 0) - 16 / 9) < 0.001);
+  assert.equal(workflowDefaultAspectRatio(noSize), null);
+
+  assert.deepEqual(extractAspectRatio('2.39:1 (Anamorphic)'), { label: '2.39:1', value: 2.39 });
+  assert.equal(extractAspectRatio('crop'), null);
+  assert.equal(extractAspectRatio('0:9'), null);
+  assert.equal(extractAspectRatio('12:34:56'), null);
 });

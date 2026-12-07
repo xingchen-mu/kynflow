@@ -1,6 +1,7 @@
 // Minimal builder for ComfyUI API-format prompts.
 
 import type { ComfyApiNode, MediaKind } from '../../shared/types.ts';
+import { parseStrictAspect } from '../../shared/workflows.ts';
 
 export type Ref = [string, number];
 
@@ -50,10 +51,7 @@ export function snap(v: number, multiple: number): number {
 }
 
 export function parseAspect(aspect: string): number | null {
-  const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(aspect.trim());
-  if (!m) return null;
-  const r = Number(m[1]) / Number(m[2]);
-  return r > 0 && Number.isFinite(r) ? r : null;
+  return parseStrictAspect(aspect);
 }
 
 /** Width/height with the given aspect ratio and pixel budget (in megapixels, 1 MP = 1024²). */

@@ -75,7 +75,7 @@ function InputRow({
           ? ['select', 'aspect', 'text']
           : field?.kind === 'boolean'
             ? ['boolean']
-            : ['prompt', 'negative', 'text'];
+            : ['prompt', 'negative', 'aspect', 'text'];
   return (
     <div className={`map-row ${isParam ? 'param' : ''}`}>
       <select className="map-type" value={inp.type} onChange={(e) => onChange({ ...inp, type: e.target.value as WorkflowInputType, options: inp.options ?? field?.options })}>
