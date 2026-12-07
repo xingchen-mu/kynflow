@@ -1,6 +1,7 @@
 import type { AssetInfo, CanvasItem, WorkflowLike } from '../../shared/types';
 import { setWorkflows, useStore } from '../store';
 import { api } from '../lib/api';
+import { aspectFromOption, workflowRequestAspect } from '../../shared/workflow-aspect';
 import { displaySize } from '../../shared/geometry';
 import { aspectValue } from '../generation/models';
 import { CARD_SIZE } from '../../shared/media';import { IMAGE_LONG_SIDE, VIDEO_LONG_SIDE } from '../canvas/items';
@@ -28,11 +29,12 @@ export async function runWorkflow(
 ) {
   const { composer } = get();
   const first = opts.images[0]?.asset;
-  const hasSize = wf.inputs.some((i) => i.type === 'width') && wf.inputs.some((i) => i.type === 'height');
-  const aspect = hasSize ? (opts.aspect ?? 'auto') : 'auto';
+  const aspect = workflowRequestAspect(wf.inputs, opts.aspect);
   const widthInput = wf.inputs.find((i) => i.type === 'width');
   const heightInput = wf.inputs.find((i) => i.type === 'height');
-  const defaultRatio = Number(widthInput?.default) / Number(heightInput?.default);
+  const aspectInput = wf.inputs.find((i) => i.type === 'aspect');
+  const defaultRatio = aspectValue(aspectFromOption(String(aspectInput?.default ?? '')) ?? '') ??
+    Number(widthInput?.default) / Number(heightInput?.default);
   const ratio =
     aspectValue(aspect) ??
     (first ? first.width / first.height : Number.isFinite(defaultRatio) && defaultRatio > 0 ? defaultRatio : wf.kind === 'video' ? 16 / 9 : wf.kind === 'image' ? 1 : 1);

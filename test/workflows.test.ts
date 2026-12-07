@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { CustomWorkflow } from '../shared/types.ts';
+import { workflowAspectChoices, workflowControlsAspect, workflowRequestAspect } from '../shared/workflow-aspect.ts';
 import { WorkflowFormatError, detectWorkflow, parseWorkflowJson } from '../server/workflows/custom.ts';
 import { describeCapability, matchesCapability, resolveCapability } from '../server/workflows/capability.ts';
 import { RequestError, buildWorkflow } from '../server/workflows/index.ts';
@@ -67,6 +68,41 @@ test('an imported workflow gets the prompt, seed and a new shape with the same p
   assert.ok(Math.abs((w * h) / base - 1) < 0.1);
   // The stored workflow is not changed by a run.
   assert.notEqual(wf.graph[input('prompt').node].inputs[input('prompt').field], '海边的灯塔');
+});
+
+test('Krea2 offers the ResolutionSelector ratios and submits the selected combo value', () => {
+  const wf = preset('krea2-turbo');
+  assert.ok(!wf.inputs.some((i) => i.type === 'width' || i.type === 'height'));
+  assert.equal(workflowControlsAspect(wf.inputs), true);
+  assert.ok(workflowAspectChoices(wf.inputs).includes('16:9'));
+  assert.equal(workflowRequestAspect(wf.inputs, '5:4'), 'auto');
+  const aspectInput = wf.inputs.find((i) => i.type === 'aspect')!;
+  const request = { op: 'custom' as const, workflow: wf.id, aspect: workflowRequestAspect(wf.inputs, '16:9') };
+  assert.equal(request.aspect, '16:9');
+  const build = (aspect: string) => buildWorkflow({ ...request, aspect }, { images: [], videos: [] }, 7, () => wf);
+  assert.equal(build(request.aspect).graph[aspectInput.node].inputs[aspectInput.field], '16:9 (Widescreen)');
+  assert.equal(build('auto').graph[aspectInput.node].inputs[aspectInput.field], aspectInput.default);
+});
+
+test('imported ResolutionSelector exposes its megapixel budget without literal dimensions', () => {
+  const source = preset('krea2-turbo');
+  const info = { ResolutionSelector: { input: { required: {
+    aspect_ratio: [['1:1 (Square)', '9:16 (Portrait Widescreen)']],
+    megapixels: ['FLOAT', { min: 0.2, max: 4, step: 0.1 }],
+  } } } };
+  const { workflow } = detectWorkflow(source.graph, info);
+  const wf = { ...source, ...workflow };
+  assert.deepEqual(workflowAspectChoices(wf.inputs), ['1:1', '9:16']);
+  const mp = wf.inputs.find((i) => i.id === 'megapixels');
+  assert.ok(mp);
+  assert.deepEqual([mp.default, mp.min, mp.max, mp.step], [1, 0.2, 4, 0.1]);
+  const built = buildWorkflow(
+    { op: 'custom', workflow: wf.id, aspect: '9:16', params: { megapixels: 2.5 } },
+    { images: [], videos: [] }, 7, () => wf,
+  );
+  assert.equal(built.graph[mp.node].inputs.aspect_ratio, '9:16 (Portrait Widescreen)');
+  assert.equal(built.graph[mp.node].inputs.megapixels, 2.5);
+  assert.equal(source.graph[mp.node].inputs.megapixels, 1);
 });
 
 test('importing finds the prompt and the output of an exported graph', () => {

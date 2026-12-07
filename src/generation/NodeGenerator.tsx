@@ -3,11 +3,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { blockReason, isBlock, licenseLabel } from '../../shared/licenses';
 import { CARD_SIZE, thumbUrl } from '../../shared/media';
 import { isMediaKind } from '../../shared/media';
+import { workflowAspectChoices, workflowControlsAspect, workflowRequestAspect } from '../../shared/workflow-aspect';
 import { toScreen } from '../../shared/geometry';
 import type { MediaKind, WorkflowInput, WorkflowLike } from '../../shared/types';
 import { activeWorkflow, findWorkflow, promptOptional } from '../workflows/actions';
 import { composerReferences, generateFromComposer, promptSource } from './actions';
-import { IMAGE_ASPECTS, IMAGE_MODELS, VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_MODELS, unavailableReason } from './models';
+import { IMAGE_ASPECTS, IMAGE_MODELS, VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_MODELS, aspectValue, unavailableReason } from './models';
 import { patchItem, select, setComposer, useStore } from '../store';
 import { Dropdown, type DropdownOption } from '../components/Dropdown';
 import { list, t } from '../i18n';
@@ -25,8 +26,7 @@ const KIND_LABEL: Record<MediaKind, string> = {
 };
 
 function AspectIcon({ aspect }: { aspect: string }) {
-  const m = /^(\d+):(\d+)$/.exec(aspect);
-  const r = m ? Number(m[1]) / Number(m[2]) : 1;
+  const r = aspectValue(aspect) ?? 1;
   const w = r >= 1 ? 14 : 14 * r;
   const h = r >= 1 ? 14 / r : 14;
   return (
@@ -254,13 +254,16 @@ export function NodeGenerator() {
     { value: MANAGE, label: t('导入 / 管理工作流…'), action: true, section: t('我的工作流') },
   ];
 
-  const hasSize = wf ? wf.inputs.some((i) => i.type === 'width') : visual;
-  const aspect = isVideo ? composer.videoAspect : composer.imageAspect;
+  const canAdjustAspect = wf ? workflowControlsAspect(wf.inputs) : visual;
+  const selectedAspect = isVideo ? composer.videoAspect : composer.imageAspect;
+  const aspect = wf ? workflowRequestAspect(wf.inputs, selectedAspect) : selectedAspect;
+  const workflowChoices = wf ? workflowAspectChoices(wf.inputs) : [];
+  const ratios = workflowChoices.length ? workflowChoices : isImage ? IMAGE_ASPECTS : VIDEO_ASPECTS;
   const hasRef = refs.length > 0 && (wf || isImage || composer.videoModel !== 'minimax-ref');
   const autoLabel = wf ? (hasRef ? t('跟随输入图') : t('工作流默认')) : isImage ? t('跟随参考图') : t('跟随首帧');
   const aspectOptions: DropdownOption<string>[] = [
     { value: 'auto', label: autoLabel, desc: wf ? undefined : hasRef ? undefined : isImage ? t('没有参考图时为 1:1') : t('没有首帧时为 16:9') },
-    ...(isImage ? IMAGE_ASPECTS : VIDEO_ASPECTS).map((a) => ({ value: a, label: a })),
+    ...ratios.map((a) => ({ value: a, label: a })),
   ];
   const aspectDisplay = aspect === 'auto' ? (hasRef ? t('自动') : wf ? t('默认') : isImage ? '1:1' : '16:9') : aspect;
   const durations = !wf && isVideo ? VIDEO_DURATIONS[composer.videoModel as keyof typeof VIDEO_DURATIONS] ?? VIDEO_DURATIONS.minimax : [];
@@ -384,7 +387,7 @@ export function NodeGenerator() {
             }
           }}
         />
-        {hasSize && (
+        {canAdjustAspect && (
           <Dropdown
             value={aspect}
             options={aspectOptions}

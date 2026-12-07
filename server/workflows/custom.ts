@@ -18,6 +18,7 @@ import type {
 } from '../../shared/types.ts';
 import { type BuiltWorkflow, type InputFile, type Stage, parseAspect, sizeForAspect } from './graph.ts';
 import { comboOptions } from './models.ts';
+import { aspectFromOption } from '../../shared/workflow-aspect.ts';
 import { msg } from '../../shared/i18n.ts';
 import { list, t } from '../i18n.ts';
 
@@ -319,9 +320,23 @@ export function detectWorkflow(graph: ComfyApiGraph, info?: ObjectInfo): Omit<Wo
     for (const [field, value] of Object.entries(node.inputs)) {
       if (typeof value !== 'string' || !/aspect/i.test(field)) continue;
       const opts = comboOptions(info?.[node.class_type]?.input.required?.[field] ?? info?.[node.class_type]?.input.optional?.[field]);
-      if (opts?.some((o) => /^\d+(\.\d+)?:\d+/.test(o)) && !inputs.some((i) => i.type === 'aspect')) {
+      if (opts?.some(aspectFromOption) && !inputs.some((i) => i.type === 'aspect')) {
         inputs.push({ id: 'aspect', type: 'aspect', node: id, field, label: msg('画面比例'), default: value, options: opts });
       }
+    }
+  }
+
+  // ResolutionSelector uses a separate numeric pixel budget, not width/height.
+  const aspectNode = inputs.find((i) => i.type === 'aspect')?.node;
+  if (aspectNode && graph[aspectNode].class_type === 'ResolutionSelector') {
+    const value = graph[aspectNode].inputs.megapixels;
+    const spec = info?.ResolutionSelector?.input.required?.megapixels ?? info?.ResolutionSelector?.input.optional?.megapixels;
+    if (typeof value === 'number' && Number.isFinite(value) && (spec?.[0] === 'FLOAT' || spec?.[0] === 'INT')) {
+      const meta = (spec[1] ?? {}) as { min?: number; max?: number; step?: number };
+      inputs.push({
+        id: 'megapixels', type: 'number', node: aspectNode, field: 'megapixels',
+        label: msg('清晰度（百万像素）'), default: value, min: meta.min, max: meta.max, step: meta.step,
+      });
     }
   }
 
@@ -554,9 +569,9 @@ export function buildCustom(wf: CustomWorkflow, req: Extract<TaskRequest, { op: 
     let best: string | undefined;
     let bestDiff = Infinity;
     for (const o of a.options) {
-      const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)/.exec(o);
-      if (!m) continue;
-      const diff = Math.abs(Math.log(Number(m[1]) / Number(m[2]) / wanted));
+      const ratio = parseAspect(aspectFromOption(o) ?? '');
+      if (!ratio) continue;
+      const diff = Math.abs(Math.log(ratio / wanted));
       if (diff < bestDiff) {
         bestDiff = diff;
         best = o;
