@@ -12,6 +12,7 @@ import { IMAGE_ASPECTS, IMAGE_MODELS, VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_MODE
 import { patchItem, select, setComposer, useStore } from '../store';
 import { Dropdown, type DropdownOption } from '../components/Dropdown';
 import { list, t } from '../i18n';
+import { applyNumberParamChange, clearNumberParamDraft, numberParamDisplayValue, type ParamDrafts } from './paramDrafts';
 
 const MANAGE = '__manage';
 const BROWSE = '__presets';
@@ -49,9 +50,16 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
   const params = wf.inputs.filter((i) => PARAM_TYPES.has(i.type));
   const values = useStore((s) => s.composer.params[wf.id]) ?? {};
   const [open, setOpen] = useState(false);
+  const [drafts, setDrafts] = useState<ParamDrafts>({});
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!open) return;
+    setDrafts({});
+  }, [wf.id]);
+  useEffect(() => {
+    if (!open) {
+      setDrafts({});
+      return;
+    }
     const close = (e: PointerEvent) => {
       const target = e.target;
       if (ref.current?.contains(target as Node)) return;
@@ -65,12 +73,6 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
   const setValue = (inp: WorkflowInput, v: string | number | boolean) => {
     const all = useStore.getState().composer.params;
     setComposer({ params: { ...all, [wf.id]: { ...(all[wf.id] ?? {}), [inp.id]: v } } });
-  };
-  const clearValue = (inp: WorkflowInput) => {
-    const all = useStore.getState().composer.params;
-    const nextWf = { ...(all[wf.id] ?? {}) };
-    delete nextWf[inp.id];
-    setComposer({ params: { ...all, [wf.id]: nextWf } });
   };
   const changed = params.filter((p) => values[p.id] !== undefined && values[p.id] !== '' && values[p.id] !== p.default).length;
   return (
@@ -95,21 +97,20 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
                 ) : p.type === 'number' ? (
                   <input
                     type="number"
-                    value={v === undefined || v === '' ? '' : Number(v)}
+                    value={numberParamDisplayValue(p.id, values, p.default, drafts)}
                     min={p.min}
                     max={p.max}
                     step={p.step ?? 'any'}
                     onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw === '') setValue(p, '');
-                      else {
-                        const n = Number(raw);
-                        if (Number.isFinite(n)) setValue(p, n);
+                      const current = useStore.getState().composer.params[wf.id] ?? {};
+                      const next = applyNumberParamChange(p.id, e.target.value, current, drafts);
+                      setDrafts(next.drafts);
+                      if (next.valuesChanged) {
+                        const all = useStore.getState().composer.params;
+                        setComposer({ params: { ...all, [wf.id]: next.values } });
                       }
                     }}
-                    onBlur={(e) => {
-                      if (e.target.value === '') clearValue(p);
-                    }}
+                    onBlur={() => setDrafts((d) => clearNumberParamDraft(p.id, d))}
                   />
                 ) : (
                   <input type="text" value={String(v ?? '')} onChange={(e) => setValue(p, e.target.value)} />
@@ -117,7 +118,13 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
               </label>
             );
           })}
-          <button className="param-reset" onClick={() => setComposer({ params: { ...useStore.getState().composer.params, [wf.id]: {} } })}>
+          <button
+            className="param-reset"
+            onClick={() => {
+              setDrafts({});
+              setComposer({ params: { ...useStore.getState().composer.params, [wf.id]: {} } });
+            }}
+          >
             {t('恢复默认')}
           </button>
         </div>

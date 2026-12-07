@@ -627,13 +627,20 @@ export function buildCustom(
   for (const s of of('seed')) set(s, seed % 4294967295);
 
   // Output size: keep the author's pixel budget, change the shape.
+  const requestedAspect = req.aspect?.trim() || undefined;
+  const explicitAspect = requestedAspect && requestedAspect !== 'auto' ? requestedAspect : undefined;
+  const first = files.images[0];
+  const validFirst =
+    first && Number.isFinite(first.width) && Number.isFinite(first.height) && first.width > 0 && first.height > 0 ? first : undefined;
+  const firstImageRatio = validFirst ? validFirst.width / validFirst.height : null;
   let size: { width: number; height: number } | undefined;
   const [w] = of('width');
   const [h] = of('height');
   if (w && h) {
     const baseW = Number(graph[w.node]?.inputs[w.field]) || 1024;
     const baseH = Number(graph[h.node]?.inputs[h.field]) || 1024;
-    const ratio = req.aspect && req.aspect !== 'auto' ? parseStrictAspect(req.aspect) : files.images[0] ? files.images[0].width / files.images[0].height : null;
+    const rawRatio = explicitAspect ? parseStrictAspect(explicitAspect) : firstImageRatio;
+    const ratio = rawRatio !== null && Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : null;
     size = ratio ? sizeForAspect(ratio, (baseW * baseH) / 2 ** 20, 32) : { width: baseW, height: baseH };
     set(w, size.width);
     set(h, size.height);
@@ -641,12 +648,7 @@ export function buildCustom(
 
   // Ratio dropdowns: pick the option closest to the requested (or first input's) shape.
   for (const a of of('aspect')) {
-    const wanted =
-      req.aspect && req.aspect !== 'auto'
-        ? extractAspectRatio(req.aspect)?.value ?? null
-        : files.images[0]
-          ? files.images[0].width / files.images[0].height
-          : null;
+    const wanted = explicitAspect ? extractAspectRatio(explicitAspect)?.value ?? null : firstImageRatio;
     const nodeClass = graph[a.node]?.class_type;
     const options = a.options?.length
       ? a.options
@@ -654,15 +656,15 @@ export function buildCustom(
         ? comboOptions(info?.[nodeClass]?.input.required?.[a.field] ?? info?.[nodeClass]?.input.optional?.[a.field])
         : undefined;
     if (options?.length) {
-      if (req.aspect && req.aspect !== 'auto' && options.includes(req.aspect)) set(a, req.aspect);
-      else if (wanted) {
+      if (explicitAspect && options.includes(explicitAspect)) set(a, explicitAspect);
+      else if (wanted && Number.isFinite(wanted) && wanted > 0) {
         const best = matchAspectOption(options, wanted);
         if (best) set(a, best);
       }
-    } else if (req.aspect && req.aspect !== 'auto') {
+    } else if (explicitAspect) {
       const current = graph[a.node]?.inputs[a.field];
-      if (typeof current === 'string' && parseStrictAspect(current) !== null && parseStrictAspect(req.aspect) !== null) {
-        set(a, req.aspect.trim());
+      if (typeof current === 'string' && parseStrictAspect(current) !== null && parseStrictAspect(explicitAspect) !== null) {
+        set(a, explicitAspect);
       }
     }
   }
@@ -690,9 +692,9 @@ export function buildCustom(
       const rawAspect = graph[a.node]?.inputs[a.field];
       const aspectRatio =
         (typeof rawAspect === 'string' ? extractAspectRatio(rawAspect)?.value : undefined) ??
-        (req.aspect && req.aspect !== 'auto' ? extractAspectRatio(req.aspect)?.value : undefined) ??
-        (files.images[0] ? files.images[0].width / files.images[0].height : undefined);
-      if (aspectRatio) {
+        (explicitAspect ? extractAspectRatio(explicitAspect)?.value : undefined) ??
+        (firstImageRatio ?? undefined);
+      if (aspectRatio !== undefined && Number.isFinite(aspectRatio) && aspectRatio > 0) {
         const rawMp = Number(graph[a.node]?.inputs.megapixels);
         const mp = Number.isFinite(rawMp) && rawMp > 0 ? rawMp : wf.kind === 'video' ? 0.4 : 1;
         const rawMult = Number(graph[a.node]?.inputs.multiple);
@@ -708,11 +710,10 @@ export function buildCustom(
     if (node && typeof node.inputs.filename_prefix === 'string') node.inputs.filename_prefix = `kynflow/${slug(wf.name)}`;
   }
 
-  const first = files.images[0];
   const expectedSize =
     size ??
-    (first
-      ? { width: first.width, height: first.height }
+    (validFirst
+      ? { width: validFirst.width, height: validFirst.height }
       : wf.kind === 'video'
         ? { width: 1280, height: 720 }
         : wf.kind === 'image'

@@ -31,9 +31,11 @@ export async function runWorkflow(
   const first = opts.images[0]?.asset;
   const aspect = resolveWorkflowAspect(wf, opts.aspect);
   const defaultRatio = workflowDefaultAspectRatio(wf);
-  const ratio =
-    aspectValue(aspect) ??
-    (first ? first.width / first.height : defaultRatio ?? (wf.kind === 'video' ? 16 / 9 : 1));
+  const firstRatio =
+    first && Number.isFinite(first.width) && Number.isFinite(first.height) && first.width > 0 && first.height > 0
+      ? first.width / first.height
+      : null;
+  const ratio = aspectValue(aspect) ?? firstRatio ?? defaultRatio ?? (wf.kind === 'video' ? 16 / 9 : 1);
   const rawParams = composer.params[wf.id] ?? {};
   const params = Object.fromEntries(Object.entries(rawParams).filter(([, v]) => v !== ''));
   const size =

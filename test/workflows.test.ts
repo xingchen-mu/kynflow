@@ -12,6 +12,7 @@ import {
   workflowControlsAspect,
   workflowDefaultAspectRatio,
 } from '../shared/workflows.ts';
+import { applyNumberParamChange, clearNumberParamDraft, numberParamDisplayValue } from '../src/generation/paramDrafts.ts';
 
 const file = (name: string, width = 1024, height = 1024) => ({ comfyName: name, width, height });
 const nodesOf = (graph: Record<string, { class_type: string }>) => Object.values(graph).map((n) => n.class_type);
@@ -472,4 +473,142 @@ test('shared workflow aspect helpers support aspect-only, width+height, and non-
   assert.equal(extractAspectRatio('crop'), null);
   assert.equal(extractAspectRatio('0:9'), null);
   assert.equal(extractAspectRatio('12:34:56'), null);
+});
+
+test('buildWorkflow trims whitespace-padded req.aspect consistently', () => {
+  const krea = preset('krea2-turbo');
+  const autoKrea = buildWorkflow(
+    { op: 'custom', workflow: krea.id, prompt: 'lighthouse', aspect: ' auto ' },
+    { images: [], videos: [] },
+    1,
+    () => krea,
+  );
+  assert.equal(autoKrea.graph['49'].inputs.aspect_ratio, '1:1 (Square)');
+
+  const exactOptionKrea = buildWorkflow(
+    { op: 'custom', workflow: krea.id, prompt: 'lighthouse', aspect: ' 16:9 (Widescreen) ' },
+    { images: [], videos: [] },
+    2,
+    () => krea,
+  );
+  assert.equal(exactOptionKrea.graph['49'].inputs.aspect_ratio, '16:9 (Widescreen)');
+
+  const minimax = preset('minimax-h3-i2v');
+  const autoVideo = buildWorkflow(
+    { op: 'custom', workflow: minimax.id, prompt: 'pan', aspect: ' auto ', images: ['ref'] },
+    { images: [file('ref.png', 1920, 1080)], videos: [] },
+    3,
+    () => minimax,
+  );
+  assert.equal(autoVideo.graph['115'].inputs.aspect_ratio, '16:9 (Widescreen)');
+
+  const qwen = preset('qwen-image-2512');
+  const autoSize = buildWorkflow(
+    { op: 'custom', workflow: qwen.id, prompt: 'pan', aspect: ' auto ', images: ['ref'] },
+    { images: [file('ref.png', 1920, 1080)], videos: [] },
+    4,
+    () => qwen,
+  );
+  const wInput = qwen.inputs.find((i) => i.type === 'width')!;
+  const hInput = qwen.inputs.find((i) => i.type === 'height')!;
+  const w = Number(autoSize.graph[wInput.node].inputs[wInput.field]);
+  const h = Number(autoSize.graph[hInput.node].inputs[hInput.field]);
+  assert.ok(Math.abs(w / h - 16 / 9) < 0.05);
+
+  const plainStringWf: CustomWorkflow = {
+    id: 'plain-aspect-trim',
+    name: 'Plain Aspect Trim',
+    createdAt: 0,
+    updatedAt: 0,
+    ...made('image', [
+      slot('prompt'),
+      { id: 'aspect', type: 'aspect', node: '1', field: 'aspect_ratio', label: '画面比例', default: '1:1' },
+    ]),
+    graph: { '1': { class_type: 'PlainAspect', inputs: { x: '', aspect_ratio: '1:1' } } },
+  };
+  const plainBuilt = buildWorkflow(
+    { op: 'custom', workflow: plainStringWf.id, prompt: 'sunset', aspect: ' 16:9 ' },
+    { images: [], videos: [] },
+    5,
+    () => plainStringWf,
+  );
+  assert.equal(plainBuilt.graph['1'].inputs.aspect_ratio, '16:9');
+});
+
+test('buildWorkflow guards against non-positive anomalous input image dimensions', () => {
+  const anomalous = file('broken.png', 1024, 0);
+
+  const minimax = preset('minimax-h3-i2v');
+  const videoBuilt = buildWorkflow(
+    { op: 'custom', workflow: minimax.id, prompt: 'pan', aspect: 'auto', images: ['broken'] },
+    { images: [anomalous], videos: [] },
+    1,
+    () => minimax,
+  );
+  assert.equal(videoBuilt.graph['115'].inputs.aspect_ratio, '1:1 (Square)');
+  assert.ok(Number.isFinite(videoBuilt.expected.width) && videoBuilt.expected.width > 0);
+  assert.ok(Number.isFinite(videoBuilt.expected.height) && videoBuilt.expected.height > 0);
+
+  const unparseableAspectWf: CustomWorkflow = {
+    id: 'unparseable-aspect',
+    name: 'Unparseable Aspect',
+    createdAt: 0,
+    updatedAt: 0,
+    ...made('image', [
+      slot('prompt'),
+      slot('image'),
+      { id: 'aspect', type: 'aspect', node: '1', field: 'aspect_ratio', label: '画面比例', default: 'custom', options: ['custom'] },
+    ]),
+    graph: { '1': { class_type: 'CustomSelector', inputs: { x: '', aspect_ratio: 'custom' } } },
+  };
+  const fallbackBuilt = buildWorkflow(
+    { op: 'custom', workflow: unparseableAspectWf.id, prompt: 'sunset', aspect: 'auto', images: ['broken'] },
+    { images: [anomalous], videos: [] },
+    2,
+    () => unparseableAspectWf,
+  );
+  assert.deepEqual(fallbackBuilt.expected, { kind: 'image', width: 1024, height: 1024 });
+
+  const qwen = preset('qwen-image-2512');
+  const sizedBuilt = buildWorkflow(
+    { op: 'custom', workflow: qwen.id, prompt: 'sunset', aspect: 'auto', images: ['broken'] },
+    { images: [anomalous], videos: [] },
+    3,
+    () => qwen,
+  );
+  const wInput = qwen.inputs.find((i) => i.type === 'width')!;
+  const hInput = qwen.inputs.find((i) => i.type === 'height')!;
+  assert.equal(sizedBuilt.graph[wInput.node].inputs[wInput.field], 1328);
+  assert.equal(sizedBuilt.graph[hInput.node].inputs[hInput.field], 1328);
+});
+
+test('numeric parameter draft helpers keep empty strings out of persisted state while clearing custom values', () => {
+  assert.equal(numberParamDisplayValue('megapixels', {}, 1, {}), '1');
+  assert.equal(numberParamDisplayValue('megapixels', { megapixels: '' }, 1, {}), '1');
+
+  const clearedDefault = applyNumberParamChange('megapixels', '', {}, {});
+  assert.equal(clearedDefault.valuesChanged, false);
+  assert.equal('megapixels' in clearedDefault.values, false);
+  assert.equal(clearedDefault.drafts.megapixels, '');
+  assert.equal(numberParamDisplayValue('megapixels', clearedDefault.values, 1, clearedDefault.drafts), '');
+  assert.equal(numberParamDisplayValue('megapixels', clearedDefault.values, 1, clearNumberParamDraft('megapixels', clearedDefault.drafts)), '1');
+
+  const clearedCustom = applyNumberParamChange('megapixels', '', { megapixels: 2, other: true }, {});
+  assert.equal(clearedCustom.valuesChanged, true);
+  assert.equal('megapixels' in clearedCustom.values, false);
+  assert.equal(clearedCustom.values.other, true);
+  assert.equal(clearedCustom.drafts.megapixels, '');
+  assert.equal(numberParamDisplayValue('megapixels', clearedCustom.values, 1, clearedCustom.drafts), '');
+  assert.equal(numberParamDisplayValue('megapixels', clearedCustom.values, 1, clearNumberParamDraft('megapixels', clearedCustom.drafts)), '1');
+
+  const formattedInput = applyNumberParamChange('megapixels', '1.50', {}, {});
+  assert.equal(formattedInput.valuesChanged, true);
+  assert.equal(formattedInput.values.megapixels, 1.5);
+  assert.equal(formattedInput.drafts.megapixels, '1.50');
+  assert.equal(numberParamDisplayValue('megapixels', formattedInput.values, 1, formattedInput.drafts), '1.50');
+  assert.equal(numberParamDisplayValue('megapixels', formattedInput.values, 1, clearNumberParamDraft('megapixels', formattedInput.drafts)), '1.5');
+
+  const overflowInput = applyNumberParamChange('megapixels', '1e500', { megapixels: 2 }, {});
+  assert.equal(overflowInput.valuesChanged, false);
+  assert.equal(overflowInput.values.megapixels, 2);
 });
