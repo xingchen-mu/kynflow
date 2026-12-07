@@ -448,3 +448,28 @@ test('a setting several boards of a series share is offered for promotion, unles
   assert.equal(memoryPromotions({ ...empty, entries: [entry('世界观：近未来上海')] }, boards).length, 0);
 });
 
+test('searching across series, board, and user embeds the query text once instead of per scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-memory-embed-once-'));
+  const calls: string[][] = [];
+  const embedder = {
+    model: 'fake',
+    async embed(texts: string[]) {
+      calls.push(texts);
+      return texts.map((text) => (text.includes('造型') || text.includes('短发') || text.includes('配色') || text.includes('风衣') ? [1, 0] : [0, 1]));
+    },
+  };
+  const m = new MemoryStore(dir, embedder);
+  const seriesId = 'series-embed';
+  await m.apply(board, [
+    { action: 'add', scope: 'series', type: 'setting', text: '主角风衣设定' },
+    { action: 'add', scope: 'board', type: 'setting', text: '本集短发细节' },
+    { action: 'add', scope: 'user', type: 'preference', text: '喜欢冷色调配色' },
+  ], seriesId);
+  await m.search(board, { text: '主角造型' }, seriesId);
+  assert.equal(calls.filter((batch) => batch.length === 1 && batch[0] === '主角造型').length, 1);
+  calls.length = 0;
+  const warmHits = await m.search(board, { text: '主角造型' }, seriesId);
+  assert.ok(warmHits.length >= 2);
+  assert.deepEqual(calls, [['主角造型']]);
+});
+

@@ -33,7 +33,7 @@ import { speedNote } from './estimate.ts';
 import { SUMMARY_PROMPT, commercialRules, languageRule, systemPrompt } from './prompt.ts';
 import { type CanvasTool, type Json, type ToolContext, type ToolOutput, canvasTools } from './tools.ts';
 import { writeJson } from './write.ts';
-import { type MemoryOp, MemoryStore, describeMemory, memoryBlock, memoryPromotions } from './memory.ts';
+import { type MemoryHit, type MemoryOp, MemoryStore, describeMemory, memoryBlock, memoryPromotions } from './memory.ts';
 import { createEmbedder } from './embeddings.ts';
 import type { AgentExperience, AgentTask, AgentTaskGraph, AgentTraceEvent, VisualCritique, VisualDimension, AgentHarnessProfile, VisualCriterion } from '../../shared/types.ts';
 import { emptyTaskGraph, visualCriterionPass, changeTaskGraph, recoverTaskGraph, reconcileTaskGraph } from './task-graph.ts';
@@ -150,6 +150,28 @@ export function compactError(message: string, limit = MAX_ERROR_CHARS): string {
   return `${text.slice(0, limit)}…\n${t('（后面的内容太长，没有带过来。先按前面说的改，不要用同样的参数重试。）')}`;
 }
 
+/** Drains both steering and follow-up queues in priority order without losing or duplicating messages. */
+export function drainQueued(agent: Agent): AgentMessage[] {
+  const first = agent.peekQueuedMessages();
+  if (!first.length) return [];
+  agent.clearSteeringQueue();
+  const after = agent.peekQueuedMessages();
+  agent.clearFollowUpQueue();
+  if (after.length === first.length && after.every((message, i) => message === first[i])) return first;
+  return [...first, ...after];
+}
+
+/** Total tokens of the latest non-error assistant response with recorded usage. */
+export function lastUsageSize(messages: AgentMessage[]): number | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'assistant' || m.stopReason === 'error' || !m.usage) continue;
+    const size = m.usage.input + m.usage.cacheRead + m.usage.cacheWrite + m.usage.output;
+    if (size > 0) return size;
+  }
+  return undefined;
+}
+
 interface Session {
   projectId: string;
   /** Which conversation of this board; files on disk are named after it. */
@@ -208,6 +230,7 @@ interface Session {
   contextStale?: boolean;
   /** The user edited the memory since the model last read it: the next message carries it. */
   memoryNotice?: boolean;
+  harnessMemoryCache?: { key: string; hits: MemoryHit[] };
 }
 
 /** A batch the agent asked to hear about when it finishes (kept on disk, so a restart does not lose it). */
@@ -575,6 +598,7 @@ export class AgentHub {
   private readonly dir = join(config.dataDir, 'agent');
   private readonly commandsFile = join(this.dir, 'commands.json');
   private memory = new MemoryStore(this.dir);
+  private memoryVersion = 0;
   private readonly traceStore = new AgentTraceStore(join(this.dir, 'traces'));
   private readonly traceRecorder = new AgentTraceRecorder(this.traceStore);
   private readonly taskEvents = new AgentTaskEvents(this.traceRecorder);
@@ -684,6 +708,7 @@ export class AgentHub {
     this.approvalMode = cfg.approvalMode;
     const wanted = cfg.thinking as ThinkingLevel;
     this.thinking = !this.model?.reasoning ? 'off' : (clampThinkingLevel(this.model, THINKING.has(wanted) ? wanted : 'low') as ThinkingLevel);
+    for (const s of this.live.values()) s.agent.state.thinkingLevel = this.thinking;
   }
 
   /** The model settings changed: running conversations stop, and every conversation reopens with the new model. */
@@ -695,6 +720,7 @@ export class AgentHub {
     this.live.clear();
     this.configureModel();
     this.memory = new MemoryStore(this.dir, createEmbedder(this.settings?.agentConfig().embedding));
+    this.memoryVersion++;
     this.setModelState();
     await this.refreshAuth();
   }
@@ -810,9 +836,8 @@ export class AgentHub {
   /** How full the context was at the last request, against the size at which it is condensed. */
   private contextOf(s: Session): AgentContext | null {
     if (s.contextStale) return null;
-    const last = s.agent.state.messages.findLast((m) => m.role === 'assistant') as AssistantMessage | undefined;
-    const u = last?.usage;
-    return u ? { used: u.input + u.cacheRead + u.cacheWrite + u.output, limit: this.compactAt } : null;
+    const used = lastUsageSize(s.agent.state.messages);
+    return used !== undefined ? { used, limit: this.compactAt } : null;
   }
 
   /** A user message as the panel shows it, offering to go back to it when the board was saved as it was sent. */
@@ -1039,9 +1064,19 @@ export class AgentHub {
     return { text };
   }
 
+  private availableToolNames(): string[] {
+    return this.tools.filter((tool) => this.vision || !tool.vision).map((tool) => tool.name);
+  }
+
   /** The instructions with the memory after them: set when a conversation opens and after condensing, so the cache holds. */
   private async promptFor(s: Pick<Session, 'projectId' | 'commercial' | 'lang'>): Promise<string> {
-    return `${systemPrompt(this.state.vision, s.commercial, s.lang, this.opts.profile !== 'baseline')}\n\n${this.opts.profile !== 'baseline' ? await this.skills.catalog() : ''}\n\n${await this.memoryText(s.projectId)}${this.opts.evaluationInstructions ? `\n\n${this.opts.evaluationInstructions}` : ''}`;
+    const catalog = this.opts.profile !== 'baseline' ? await this.skills.catalog(this.availableToolNames()) : '';
+    return [
+      systemPrompt(this.state.vision, s.commercial, s.lang, this.opts.profile !== 'baseline'),
+      catalog,
+      await this.memoryText(s.projectId),
+      this.opts.evaluationInstructions ?? '',
+    ].filter(Boolean).join('\n\n');
   }
 
   /** The series this board is in, when any. */
@@ -1093,6 +1128,7 @@ export class AgentHub {
     const seriesId = scope === 'series' ? await this.seriesOf(projectId) : undefined;
     if (scope === 'series' && !seriesId) throw new RequestError(t('这块画布不属于任何系列'));
     const saved = await this.memory.replace(scope, seriesId ?? projectId, memory);
+    this.memoryVersion++;
     for (const s of this.live.values()) {
       if (scope === 'user' || (scope === 'board' && s.projectId === projectId)) s.memoryNotice = true;
       else if (scope === 'series' && (await this.seriesOf(s.projectId)) === seriesId) s.memoryNotice = true;
@@ -1507,16 +1543,36 @@ export class AgentHub {
         }));
         const context = await this.harnessContext(s, filtered);
         if (!context) return filtered;
-        // Ephemeral per-inference state: never saved into conversation history or summaries.
-        const lastUser = filtered.findLastIndex((m) => m.role === 'user');
+        // Ephemeral per-inference state appended to the tail so earlier prompt prefixes stay KV-cacheable.
+        const target = filtered.length - 1;
+        const tail = filtered[target];
+        const index = tail && (tail.role === 'toolResult' || tail.role === 'user') ? target : filtered.findLastIndex((m) => m.role === 'user');
+        if (index < 0) return filtered;
+        const suffix: TextContent = { type: 'text', text: `\n<harness_context>\n${context}\n</harness_context>` };
         return filtered.map((m, i) => {
-          if (i !== lastUser || m.role !== 'user') return m;
-          const prefix: TextContent = { type: 'text', text: `<harness_context>\n${context}\n</harness_context>\n` };
-          return { ...m, content: [prefix, ...(typeof m.content === 'string' ? [{ type: 'text' as const, text: m.content }] : m.content)] };
+          if (i !== index) return m;
+          if (m.role === 'toolResult') return { ...m, content: [...m.content, suffix] };
+          if (m.role === 'user') {
+            const parts = typeof m.content === 'string' ? [{ type: 'text' as const, text: m.content }] : m.content;
+            return { ...m, content: [...parts, suffix] };
+          }
+          return m;
         });
       },
-      // One at a time: calls place items on the board and queue GPU work in order.
-      toolExecution: 'sequential',
+      prepareNextTurnWithContext: async (turn) => {
+        const before = s.agent.state.messages;
+        await this.manageContext(s);
+        const updated = s.agent.state.messages !== before;
+        if (!updated && s.agent.state.thinkingLevel === this.thinking) return undefined;
+        return {
+          ...(updated ? { context: { ...turn.context, messages: s.agent.state.messages.slice() } } : {}),
+          thinkingLevel: this.thinking,
+        };
+      },
+      steeringMode: 'all',
+      followUpMode: 'all',
+      // Only mutating / generation tools declare sequential executionMode; read-only tools can run concurrently.
+      toolExecution: 'parallel',
       identity: { attribution: null },
       sessionId: projectId,
     });
@@ -1579,12 +1635,18 @@ export class AgentHub {
         const result = await this.memory.apply(s.projectId, ops, await this.seriesOf(s.projectId), { kind: 'chat' });
         // The system prompt keeps the memory it opened with (for the cache); the next message carries the
         // fresh block, so the model does not keep working from entries it just replaced.
-        if (result.done.length) s.memoryNotice = true;
+        if (result.done.length) {
+          this.memoryVersion++;
+          s.memoryNotice = true;
+        }
         return result;
       },
       rememberEntity: async (ops) => {
         const result = await this.memory.applyEntities(s.projectId, ops, await this.seriesOf(s.projectId));
-        if (result.done.length) s.memoryNotice = true;
+        if (result.done.length) {
+          this.memoryVersion++;
+          s.memoryNotice = true;
+        }
         return result;
       },
       searchMemory: async (query) => this.memory.search(s.projectId, query, await this.seriesOf(s.projectId)),
@@ -1707,6 +1769,7 @@ export class AgentHub {
       label: def.label,
       description: def.description,
       parameters: Type.Unsafe(parameters as unknown as TSchema),
+      ...(def.readOnly ? {} : { executionMode: 'sequential' as const }),
       execute: async (_id, args, signal, onUpdate) => {
         this.checkRunBudget(s);
         s.controller?.reserve('toolCalls');
@@ -1857,15 +1920,20 @@ export class AgentHub {
 
   private async harnessContext(s: Session, messages: AgentMessage[] = []): Promise<string> {
     if (this.opts.profile === 'baseline') return '';
-    if (!s.taskGraph.tasks.length && !s.activeSkills.length && (this.opts.enhancement === 'legacy' || !s.selection?.length)) return '';
-    const board = await this.syncGraph(s);
+    const available = this.availableToolNames();
     const active = s.taskGraph.tasks.find((t) => ['running', 'reviewing', 'ready'].includes(t.status));
-    const available = this.tools.filter((tool) => this.vision || !tool.vision).map((tool) => tool.name);
     const matched = await this.skills.match(`${s.intent ?? ''} ${active?.objective ?? ''}`, available);
-    const composed = await this.skills.compose([...((!s.activeSkillsScope || s.activeSkillsScope === active?.id) ? s.activeSkills : []), ...matched.map((skill) => skill.id)], available);
+    const rawActive = !s.activeSkillsScope || s.activeSkillsScope === active?.id ? s.activeSkills : [];
+    const allowedIds = new Set((await this.skills.list()).filter((skill) => skill.tools.every((tool) => available.includes(tool))).map((skill) => skill.id));
+    const scopedActive = rawActive.filter((id) => allowedIds.has(id));
+    if (rawActive.length !== scopedActive.length) s.activeSkills = s.activeSkills.filter((id) => allowedIds.has(id));
+    if (!s.taskGraph.tasks.length && !scopedActive.length && !matched.length && (this.opts.enhancement === 'legacy' || !s.selection?.length)) return '';
+    const board = await this.syncGraph(s);
+    const syncedActive = s.taskGraph.tasks.find((t) => ['running', 'reviewing', 'ready'].includes(t.status));
+    const composed = await this.skills.compose([...scopedActive, ...matched.map((skill) => skill.id)], available);
     const [skills, experiences] = await Promise.all([
       Promise.resolve(composed.map((skill) => ({ id: `${skill.id}@${skill.version}`, text: skill.instructions }))),
-      active ? this.experience.search(active.objective, 3, { model: this.state.model }) : Promise.resolve([]),
+      syncedActive ? this.experience.search(syncedActive.objective, 3, { model: this.state.model }) : Promise.resolve([]),
     ]);
     if (this.opts.enhancement === 'legacy') return buildTaskContext(s.taskGraph, board.items, skills, experiences, (item) => describeItem(this.deps, item, 220));
     const context = buildFocusedContext({ graph: s.taskGraph, items: board.items, skills, experiences, selection: s.selection, intent: s.intent }, (item) => describeItem(this.deps, item, 220));
@@ -1878,15 +1946,34 @@ export class AgentHub {
       const id = block.source.startsWith('专业技能') ? 'skills' : block.source.startsWith('相关历史经验') ? 'experience' : block.source.startsWith('相关素材') ? 'assets' : 'tasks';
       groups.set(id, [...(groups.get(id) ?? []), block]);
     }
-    const hits = await this.memory.search(s.projectId, { text: active?.objective ?? s.intent ?? '' }, await this.seriesOf(s.projectId));
-    groups.set('memory', hits.slice(0, 5).map((hit) => contextBlock(`memory:${hit.id}`, JSON.stringify(hit), false, 0.5)));
+    const memoryQuery = (syncedActive?.objective ?? s.intent ?? '').trim();
+    const cacheKey = `${this.memoryVersion}:${s.runId ?? ''}:${memoryQuery}`;
+    let hits: MemoryHit[] = [];
+    if (memoryQuery) {
+      if (s.harnessMemoryCache?.key === cacheKey) hits = s.harnessMemoryCache.hits;
+      else {
+        hits = await this.memory.search(s.projectId, { text: memoryQuery }, await this.seriesOf(s.projectId));
+        s.harnessMemoryCache = { key: cacheKey, hits };
+      }
+    }
+    if (hits.length) groups.set('memory', hits.slice(0, 5).map((hit) => contextBlock(`memory:${hit.id}`, JSON.stringify(hit), false, 0.5)));
     // System already contains pinned memory. History stays in Pi's messages; reserve it once.
     const textMessages = messages.map((message) => JSON.stringify(message, (key, value) => key === 'data' ? undefined : value)).join('\n');
     const images = messages.reduce((count, message) => count + (Array.isArray(message.content) ? message.content.filter((part) => part.type === 'image').length : 0), 0);
-    const built = await new ContextBuilder([...groups].map(([id, blocks]) => ({ id, priority: id === 'tasks' ? 100 : id === 'assets' ? 90 : 50, retrieve: async () => blocks }))).build({
-      query: s.intent ?? '', contextWindow: this.model?.contextWindow ?? 128000, maxTokens: 18000,
-      reserves: { system: estimateContextTokens(s.agent.state.systemPrompt), tools: estimateContextTokens(JSON.stringify(s.agent.state.tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })))), history: estimateContextTokens(textMessages), images: images * 4096, output: this.runLimits.maxOutputTokens ?? Math.min(this.model?.maxTokens ?? 8192, 8192) },
-    });
+    const hasRequired = [...groups.values()].some((blocks) => blocks.some((block) => block.required));
+    let built: Awaited<ReturnType<ContextBuilder['build']>>;
+    try {
+      built = await new ContextBuilder([...groups].map(([id, blocks]) => ({ id, priority: id === 'tasks' ? 100 : id === 'assets' ? 90 : 50, retrieve: async () => blocks }))).build({
+        query: s.intent ?? '', contextWindow: this.model?.contextWindow ?? 128000, maxTokens: 18000,
+        reserves: { system: estimateContextTokens(s.agent.state.systemPrompt), tools: estimateContextTokens(JSON.stringify(s.agent.state.tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })))), history: estimateContextTokens(textMessages), images: images * 4096, output: this.runLimits.maxOutputTokens ?? Math.min(this.model?.maxTokens ?? 8192, 8192) },
+      });
+    } catch (err) {
+      if (err instanceof ToolExecutionError && err.code === 'BUDGET_EXCEEDED' && !hasRequired) {
+        console.warn('agent: omitted optional harness context due to tight context budget');
+        return '';
+      }
+      throw err;
+    }
     this.recordTrace(s, { type: 'context', result: { characters: built.text.length, estimatedTokens: built.tokens, budget: built.budget, reserved: built.reserved, estimator: built.estimator, sources: built.blocks.map((block) => ({ source: block.source, version: block.version ?? '', required: block.required })), omittedSections: built.omitted, focusTaskId: context.focusTaskId ?? null, skills: composed.map((skill) => `${skill.id}@${skill.version}`) } });
     return built.text;
   }
@@ -2046,8 +2133,7 @@ export class AgentHub {
       while (next.length) {
         await s.agent.prompt(next);
         // Messages that arrived as the last turn was ending start the next run.
-        next = s.agent.peekQueuedMessages();
-        s.agent.clearAllQueues();
+        next = drainQueued(s.agent);
       }
     } catch (err) {
       ok = false;
@@ -2064,12 +2150,22 @@ export class AgentHub {
       controller.finish(ok && aborted?.stopReason !== 'aborted' && aborted?.stopReason !== 'error');
       // Keep "running" true until both records are durable. A message arriving during this final save
       // was accepted into pi's queues; start it before reporting the session idle.
-      const queued = s.agent.peekQueuedMessages();
-      s.agent.clearAllQueues();
+      const queued = drainQueued(s.agent);
       if (queued.length) { s.done = this.run(s, queued); return; }
       s.running = false;
       this.emit({ projectId: s.projectId, running: false, usage: s.usage });
     }
+  }
+
+  private estimateSessionSize(s: Session): number {
+    const messages = s.agent.state.messages;
+    const textMessages = messages
+      .filter((m) => m.role !== 'system')
+      .map((message) => JSON.stringify(message, (key, value) => (key === 'data' ? undefined : value)))
+      .join('\n');
+    const images = messages.reduce((count, message) => count + (Array.isArray(message.content) ? message.content.filter((part) => part.type === 'image').length : 0), 0);
+    const tools = JSON.stringify(s.agent.state.tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })));
+    return estimateContextTokens(s.agent.state.systemPrompt) + estimateContextTokens(tools) + estimateContextTokens(textMessages) + images * 4096;
   }
 
   /**
@@ -2079,10 +2175,13 @@ export class AgentHub {
    * rebuild the cache, so each happens rarely and in one go.
    */
   private async manageContext(s: Session) {
-    const last = s.agent.state.messages.findLast((m) => m.role === 'assistant') as AssistantMessage | undefined;
-    const u = last?.usage;
-    if (!this.model || !u) return;
-    const size = u.input + u.cacheRead + u.cacheWrite + u.output;
+    if (!this.model) return;
+    const lastAssistant = s.agent.state.messages.findLast((m) => m.role === 'assistant') as AssistantMessage | undefined;
+    const hitError = lastAssistant?.stopReason === 'error';
+    if (s.contextStale && !hitError) return;
+    const prior = !s.contextStale ? lastUsageSize(s.agent.state.messages) : undefined;
+    const size = hitError ? Math.max(prior ?? 0, this.estimateSessionSize(s)) : prior;
+    if (size === undefined) return;
     if (size >= this.compactAt) await this.compact(s, KEEP_TURNS);
     else if (size >= this.clearAt) await this.clearOld(s);
   }
@@ -2142,7 +2241,10 @@ export class AgentHub {
     const updates = readMemoryUpdates(text);
     if (updates.malformed) this.event(s, t('整理摘要里的记忆部分格式不对，这次没有自动写入'));
     const { done, refused } = await this.memory.apply(s.projectId, updates.ops, await this.seriesOf(s.projectId), { kind: 'condense' });
-    if (done.length) this.event(s, t('整理时记下了 {n} 处记忆：{list}', { n: done.length, list: done.join(t('；')) }));
+    if (done.length) {
+      this.memoryVersion++;
+      this.event(s, t('整理时记下了 {n} 处记忆：{list}', { n: done.length, list: done.join(t('；')) }));
+    }
     if (refused.length) this.event(s, t('整理时有 {n} 处记忆没有写入：{list}', { n: refused.length, list: refused.join(t('；')) }));
     const state = await this.stateNote(s, old);
     const condensed: UserMessage = { role: 'user', content: summaryMessage(state ? `${summary}\n\n${state}` : summary, userWords(old)), timestamp: Date.now() };
@@ -2178,8 +2280,7 @@ export class AgentHub {
       result = await this.compact(s, 1, focus?.trim().slice(0, 500) ?? '');
     } finally {
       controller.finish(result !== 'failed');
-      const queued = s.agent.peekQueuedMessages();
-      s.agent.clearAllQueues();
+      const queued = drainQueued(s.agent);
       if (queued.length) {
         s.done = this.run(s, queued);
       } else {

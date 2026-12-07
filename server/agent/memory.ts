@@ -818,6 +818,19 @@ export class MemoryStore {
     const ask = query.text?.trim() ?? '';
     const words = (query.text ?? '').split(/\s+/).map(normalize).filter(Boolean);
     const asked = [...new Set(tokens(ask))];
+    let queryVectorLoaded = false;
+    let queryVector: number[] | undefined;
+    const getQueryVector = async (): Promise<number[] | undefined> => {
+      if (queryVectorLoaded || !words.length || !this.embedder) return queryVector;
+      queryVectorLoaded = true;
+      try {
+        const [vector] = await this.embedder.embed([ask.slice(0, 500)]);
+        queryVector = vector?.length ? vector : undefined;
+      } catch (err) {
+        console.error('agent: memory embeddings unavailable; searching by keywords only', err);
+      }
+      return queryVector;
+    };
     const hits: (MemoryHit & { score: number })[] = [];
     for (const scope of scopes) {
       if (scope === 'series' && !seriesId) continue;
@@ -830,18 +843,12 @@ export class MemoryStore {
       const entries = memory.entries.filter(
         (e) => (isActiveMemory(e) || query.includeHistory) && (!query.entityId || e.entityId === query.entityId),
       );
-      const semantic =
-        words.length && this.embedder
-          ? await this.semantic(
-              scope,
-              owner,
-              new Map([
-                ...entities.map((e) => [`e${e.id}`, `${e.name} ${e.summary}`] as const),
-                ...entries.map((e) => [`m${e.id}`, `${e.text} ${e.why ?? ''} ${names.get(e.entityId ?? '') ?? ''}`] as const),
-              ]),
-              ask,
-            )
-          : undefined;
+      const texts = new Map<string, string>([
+        ...entities.map((e) => [`e${e.id}`, `${e.name} ${e.summary}`] as const),
+        ...entries.map((e) => [`m${e.id}`, `${e.text} ${e.why ?? ''} ${names.get(e.entityId ?? '') ?? ''}`] as const),
+      ]);
+      const vector = texts.size && words.length && this.embedder ? await getQueryVector() : undefined;
+      const semantic = vector ? await this.semantic(scope, owner, texts, vector) : undefined;
       /** What retrieval reads for a hit; built once so every term's document frequency is known. */
       const corpus = new Map<string, { text: string; length: number; counts: Map<string, number> }>();
       const addDoc = (key: string, text: string) => {
@@ -923,13 +930,11 @@ export class MemoryStore {
     scope: MemoryScope,
     owner: string,
     texts: Map<string, string>,
-    query: string,
+    queryVector: number[],
   ): Promise<Map<string, number> | undefined> {
     const embedder = this.embedder;
-    if (!embedder || !texts.size || !query) return undefined;
+    if (!embedder || !texts.size || !queryVector.length) return undefined;
     try {
-      const [queryVector] = await embedder.embed([query.slice(0, 500)]);
-      if (!queryVector?.length) return undefined;
       const file = this.indexFile(scope, owner);
       const index = await this.readIndex(file, embedder.model);
       const missing: { key: string; text: string; hash: string }[] = [];

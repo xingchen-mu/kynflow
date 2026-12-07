@@ -48,8 +48,8 @@ export async function probe(path: string, signal?: AbortSignal): Promise<VideoIn
  * Stretches where the sound clearly stands out: in generated shots that is mostly dialogue, since the
  * ambience stays far quieter (H3 ambience sits around -40 dB, speech around -20 dB).
  */
-export async function soundSpans(path: string, duration: number, threshold = -28): Promise<{ start: number; end: number }[]> {
-  const log = (await exec('ffmpeg', ['-hide_banner', '-nostats', '-i', path, '-vn', '-af', `silencedetect=n=${threshold}dB:d=0.25`, '-f', 'null', '-'], undefined, 'stderr')).toString();
+export async function soundSpans(path: string, duration: number, threshold = -28, signal?: AbortSignal): Promise<{ start: number; end: number }[]> {
+  const log = (await exec('ffmpeg', ['-hide_banner', '-nostats', '-i', path, '-vn', '-af', `silencedetect=n=${threshold}dB:d=0.25`, '-f', 'null', '-'], signal, 'stderr')).toString();
   return spansBetweenSilences(log, duration);
 }
 
@@ -361,7 +361,7 @@ export function placeCues(clips: { offset: number; start: number; end: number; l
  * `subtitles`, the lines are burnt in under the picture.
  */
 export async function concatClips(clips: Clip[], out: string, signal?: AbortSignal, options: CutOptions = {}): Promise<Cut> {
-  const infos = await Promise.all(clips.map((c) => probe(c.path)));
+  const infos = await Promise.all(clips.map((c) => probe(c.path, signal)));
   const W = infos[0].width - (infos[0].width % 2);
   const H = infos[0].height - (infos[0].height % 2);
   const fps = Math.round(infos[0].fps * 1000) / 1000;
@@ -379,7 +379,7 @@ export async function concatClips(clips: Clip[], out: string, signal?: AbortSign
       const lines = (c.lines ?? []).filter((l) => l.text.trim());
       if (!lines.length) return [];
       const { start, end } = ranges[i];
-      const spans = infos[i].hasAudio ? (await soundSpans(c.path, infos[i].duration)).filter((s) => Math.min(s.end, end) - Math.max(s.start, start) >= 0.3) : [];
+      const spans = infos[i].hasAudio ? (await soundSpans(c.path, infos[i].duration, -28, signal)).filter((s) => Math.min(s.end, end) - Math.max(s.start, start) >= 0.3) : [];
       return lineTimes(lines, spans, ranges[i]);
     }),
   );

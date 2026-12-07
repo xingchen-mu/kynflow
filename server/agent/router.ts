@@ -27,11 +27,14 @@ export function rankWorkflows(pool: WorkflowLike[], tasks: Task[], experiences: 
       quality: confirmed.length ? (confirmed.filter((e) => e.outcome === 'success').length + 1) / (confirmed.length + 2) : null,
       durationMs: durations.length ? durations[Math.floor(durations.length / 2)] : null };
   });
-  const maxTime = Math.max(1, ...measured.map((m) => m.durationMs ?? 0));
+  const timed = measured.map((m) => m.durationMs).filter((d): d is number => d !== null);
+  const minTime = timed.length ? Math.min(...timed) : 0;
+  const maxTime = timed.length ? Math.max(...timed) : 1;
   const total = weights.quality + weights.reliability + weights.speed + weights.cost;
   return measured.map((m) => {
     const relativeCost = m.durationMs === null ? null : m.durationMs / maxTime;
-    const efficiency = relativeCost === null ? 0.5 : 1 - relativeCost;
+    // Relative speed only differentiates when at least two workflows have distinct observed durations.
+    const efficiency = m.durationMs === null || timed.length < 2 || maxTime <= minTime ? 0.5 : minTime / m.durationMs;
     return { ...m, relativeCost, score: Math.round(10000 * (weights.quality * (m.quality ?? 0.5) + weights.reliability * m.successRate + (weights.speed + weights.cost) * efficiency) / total) / 100 };
   }).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
 }

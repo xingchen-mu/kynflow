@@ -20,8 +20,14 @@ export interface ContextProvider {
   priority: number;
   retrieve(request: ContextRequest): Promise<ContextBlock[]>;
 }
-/** Conservative UTF-8 byte estimate, not a tokenizer or a provider billing counter. */
-export const estimateContextTokens = (text: string) => Buffer.byteLength(text, 'utf8') + 16;
+const CJK = /[\u3000-\u303f\u3400-\u9fff\uf900-\uffef]/g;
+
+/** Conservative character-class token estimate (CJK ~1.1 tok/char, other ~1 tok/3.5 chars), not a billing counter. */
+export function estimateContextTokens(text: string): number {
+  const cjk = text.match(CJK)?.length ?? 0;
+  const other = text.length - cjk;
+  return Math.ceil(cjk * 1.1 + other / 3.5) + 16;
+}
 export function contextBlock(source: string, content: string, required = false, relevance = 1): ContextBlock {
   return { source, content, required, relevance, tokenCount: estimateContextTokens(content), version: createHash('sha256').update(content).digest('hex').slice(0, 16) };
 }
@@ -55,6 +61,6 @@ export class ContextBuilder {
         omitted.push(block.source);
       } else { blocks.push(block); tokens += size; }
     }
-    return { text: blocks.map((b) => b.content).join('\n\n'), blocks, omitted, tokens, budget, reserved, estimator: 'utf8-bytes-v1' as const };
+    return { text: blocks.map((b) => b.content).join('\n\n'), blocks, omitted, tokens, budget, reserved, estimator: 'char-class-v1' as const };
   }
 }

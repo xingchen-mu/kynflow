@@ -328,7 +328,7 @@ export async function runCut(
   try {
     const out = join(dir, 'cut.mp4');
     const cut = await concatClips(clips, out, signal, { level: options.level !== false, subtitles: options.subtitles !== false });
-    const info = await probe(out);
+    const info = await probe(out, signal);
     const asset = await deps.assets.save(await readFile(out), { filename: 'cut.mp4', mime: 'video/mp4', size: { width: info.width, height: info.height }, name: '成片' });
     return { asset: publicAsset(asset), cut, items };
   } finally {
@@ -575,14 +575,14 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         const stored = deps.assets.get(media.id);
         if (!stored) throw new Error(t('节点 {id} 的视频文件不见了', { id: video.id }));
         const path = deps.assets.path(stored);
-        const info = await probe(path);
+        const info = await probe(path, ctx.signal);
         const count = Math.max(2, Math.min(12, Math.round(args.count ?? 6)));
         // Seeking exactly at the end can land past the last frame, so stop just short of it.
         const last = Math.max(0, info.duration - 0.05);
         const from = Math.max(0, Math.min(args.start ?? 0, last));
         const to = Math.min(last, Math.max(from, args.end ?? last));
         const at = Array.from({ length: count }, (_, i) => Math.round((from + ((to - from) * i) / (count - 1)) * 100) / 100);
-        const tiles = await Promise.all(at.map(async (s) => ({ image: await videoFrame(path, s), label: `${s.toFixed(1)}s` })));
+        const tiles = await Promise.all(at.map(async (s) => ({ image: await videoFrame(path, s, ctx.signal), label: `${s.toFixed(1)}s` })));
         const sheet = await contactSheet(tiles, count > 6 ? 4 : 3);
         return {
           text: `\`${video.id}\`${video.name ? ` ${video.name}` : ''}：${info.duration.toFixed(2)} 秒，${info.width}×${info.height}，${Math.round(info.fps)} fps，${info.hasAudio ? '有声音' : '没有音轨'}。抽了 ${count} 帧：${at.map((s) => `${s.toFixed(1)}s`).join('、')}。`,
@@ -1163,10 +1163,10 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
               skipped.push(`\`${item.id}\` (一次最多看 ${MAX_REVIEW_CLIPS} 段视频)`);
               continue;
             }
-            const { duration } = await probe(path);
+            const { duration } = await probe(path, ctx.signal);
             const at = [Math.min(0.3, duration / 4), duration / 2, Math.max(0, duration - 0.4)];
             const label = String(++n);
-            clips.push(await Promise.all(at.map(async (s, k) => ({ image: await videoFrame(path, s), label: `${label}${'abc'[k]}` }))));
+            clips.push(await Promise.all(at.map(async (s, k) => ({ image: await videoFrame(path, s, ctx.signal), label: `${label}${'abc'[k]}` }))));
             lines.push(`${label}a、${label}b、${label}c = 开头、中间、结尾：${describeItem(deps, item, 120)}`);
           } else {
             stills.push({ image: path, label: String(++n) });
@@ -1277,8 +1277,8 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
           const stored = deps.assets.get(m.id);
           if (!stored) throw new Error(t('节点 {id} 的视频文件不见了', { id: items[i].id }));
           const path = deps.assets.path(stored);
-          const info = await probe(path);
-          const spans = info.hasAudio ? await soundSpans(path, info.duration) : [];
+          const info = await probe(path, ctx.signal);
+          const spans = info.hasAudio ? await soundSpans(path, info.duration, -28, ctx.signal) : [];
           const sound = !info.hasAudio ? '没有音轨' : spans.length ? `明显的声音在 ${spans.map((s) => `${s.start.toFixed(2)}–${s.end.toFixed(2)}`).join('、')} 秒` : '只有很轻的环境声，没有台词';
           lines.push(`\`${items[i].id}\`${items[i].name ? ` ${items[i].name}` : ''}：${info.duration.toFixed(2)} 秒；${sound}`);
         }
@@ -1362,7 +1362,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
               if (!stored) return undefined;
               const [want, got] = await Promise.all([
                 frameSignature(deps.assets.path(stored)),
-                videoFrame(c.path, 0).then((png) => frameSignature(png)),
+                videoFrame(c.path, 0, ctx.signal).then((png) => frameSignature(png)),
               ]);
               const diff = frameDistance(want, got);
               if (diff <= KEYFRAME_TOLERANCE) return undefined;
@@ -1383,8 +1383,8 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
           );
         }
         // Gate: sound the edit would lose, or audible clips with no lines written.
-        const infos = await Promise.all(clips.map((c) => probe(c.path)));
-        const spans = await Promise.all(infos.map((info, i) => (info.hasAudio ? soundSpans(clips[i].path, info.duration) : Promise.resolve([] as { start: number; end: number }[]))));
+        const infos = await Promise.all(clips.map((c) => probe(c.path, ctx.signal)));
+        const spans = await Promise.all(infos.map((info, i) => (info.hasAudio ? soundSpans(clips[i].path, info.duration, -28, ctx.signal) : Promise.resolve([] as { start: number; end: number }[]))));
         const edit = editIssues(
           clips.map((c, i) => ({
             name: items[i].name ?? items[i].id,
@@ -1420,7 +1420,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         try {
           const out = join(dir, 'cut.mp4');
           const cut = await concatClips(clips, out, ctx.signal, { level: args.level !== false, subtitles: args.subtitles !== false });
-          const info = await probe(out);
+          const info = await probe(out, ctx.signal);
           const name = args.name?.trim().slice(0, 60) || '成片';
           const asset = await deps.assets.save(await readFile(out), { filename: 'cut.mp4', mime: 'video/mp4', size: { width: info.width, height: info.height }, name });
           const fresh = await readBoard(deps, ctx.projectId);
@@ -1754,10 +1754,10 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         const stored = deps.assets.get(media.id);
         if (!stored) throw new Error(t('节点 {id} 的视频文件不见了', { id: video.id }));
         const path = deps.assets.path(stored);
-        const info = await probe(path);
+        const info = await probe(path, ctx.signal);
         // A time in the last moments may fall past the last frame: that is the last frame too.
         const at = typeof args.seconds === 'number' && Number.isFinite(args.seconds) && args.seconds < info.duration - 0.2 ? Math.max(0, args.seconds) : undefined;
-        const png = at === undefined ? await lastFrame(path, ctx.signal) : await videoFrame(path, at);
+        const png = at === undefined ? await lastFrame(path, ctx.signal) : await videoFrame(path, at, ctx.signal);
         if (!png.length) throw new Error(t('没有从视频里截到画面'));
         const name =
           args.name?.trim().slice(0, 60) ||

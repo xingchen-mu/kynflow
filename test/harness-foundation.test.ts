@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { AgentTask, CanvasItem } from '../shared/types.ts';
-import { ContextBuilder, contextBlock } from '../server/agent/context-builder.ts';
+import { ContextBuilder, contextBlock, estimateContextTokens } from '../server/agent/context-builder.ts';
 import { SkillEngine } from '../server/agent/skills.ts';
 import { defaultValidators, schemaVerdict, validationSignature } from '../server/agent/verification.ts';
 import { changeTaskGraph, emptyTaskGraph, reconcileTaskGraph, visualCriterionPass } from '../server/agent/task-graph.ts';
@@ -115,4 +115,28 @@ test('a wall-clock budget aborts a stalled model without waiting for the next to
   assert.equal(controller.signal.reason.code, 'BUDGET_EXCEEDED');
   controller.finish(false);
   await controller.done;
+});
+
+test('estimateContextTokens uses character-class sizing instead of raw UTF-8 byte overcounting', () => {
+  const cjk = estimateContextTokens('镜'.repeat(1000));
+  const json = estimateContextTokens('{"prompt":"a"}'.repeat(1428));
+  assert.ok(cjk > 900 && cjk < 1200, `expected realistic CJK count, got ${cjk}`);
+  assert.ok(json > 4500 && json < 6500, `expected realistic JSON count, got ${json}`);
+});
+
+test('skill matching ignores generic Chinese UI commands, matches domain bigrams, and filters catalog by capability', async (t) => {
+  const emptyUser = await mkdtemp(join(tmpdir(), 'kynflow-skill-match-'));
+  t.after(() => rm(emptyUser, { recursive: true, force: true }));
+  const skills = new SkillEngine(emptyUser);
+  const allTools = ['read_guide', 'write_note', 'batch_generate_images', 'batch_generate_videos', 'visual_critic', 'view_images', 'view_video_frames', 'list_workflows', 'run_workflow', 'search_experiences', 'crop_image', 'mark_layout', 'inspect_clips', 'assemble_video'];
+  for (const command of ['把这个节点删掉吧', '将选中的图重命名为S01', '把标题改成第一版和最终版']) {
+    assert.deepEqual(await skills.match(command, allTools), [], `unexpected match for ${command}`);
+  }
+  const photo = await skills.match('产品摄影 布光', allTools);
+  assert.ok(photo.some((s) => s.id === 'product-photography' || s.id === 'lighting'));
+  const restore = await skills.match('老照片修复', allTools);
+  assert.equal(restore[0]?.id, 'image-restoration');
+  const noVisionCatalog = await skills.catalog(['read_guide', 'list_workflows', 'search_experiences']);
+  assert.match(noVisionCatalog, /prompt-engineering/);
+  assert.doesNotMatch(noVisionCatalog, /product-photography/);
 });
