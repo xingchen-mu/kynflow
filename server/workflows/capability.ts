@@ -11,6 +11,7 @@ import type {
   WorkflowConstraints,
   WorkflowLike,
 } from '../../shared/types.ts';
+import { workflowControlsAspect } from '../../shared/workflows.ts';
 
 type Describable = Pick<CustomWorkflow, 'kind' | 'inputs' | 'outputs' | 'graph'>;
 
@@ -92,9 +93,7 @@ export function describeCapability(wf: Describable, info?: Record<string, unknow
     min_videos: videos.filter((i) => !i.optional).length,
     max_images: images.length,
     max_videos: videos.length,
-    controls_aspect:
-      (wf.inputs.some((i) => i.type === 'width') && wf.inputs.some((i) => i.type === 'height')) ||
-      wf.inputs.some((i) => i.type === 'aspect'),
+    controls_aspect: workflowControlsAspect(wf),
     requires_prompt: wf.inputs.some((i) => i.type === 'prompt' && !String(i.default ?? '').trim()),
     ...(unverified.length ? { unverified_nodes: unverified } : {}),
   };

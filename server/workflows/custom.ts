@@ -16,7 +16,8 @@ import type {
   WorkflowInput,
   WorkflowIssue,
 } from '../../shared/types.ts';
-import { type BuiltWorkflow, type InputFile, type Stage, parseAspect, sizeForAspect } from './graph.ts';
+import { type BuiltWorkflow, type InputFile, type Stage, sizeForAspect } from './graph.ts';
+import { extractAspectRatio, matchAspectOption, parseStrictAspect } from '../../shared/workflows.ts';
 import { comboOptions } from './models.ts';
 import { msg } from '../../shared/i18n.ts';
 import { list, t } from '../i18n.ts';
@@ -314,13 +315,16 @@ export function detectWorkflow(graph: ComfyApiGraph, info?: ObjectInfo): Omit<Wo
   }
 
   // Ratio dropdowns (ResolutionSelector and friends) follow the composer's aspect setting.
+  const aspectNodes = new Set<string>();
   for (const id of ids) {
     const node = graph[id];
     for (const [field, value] of Object.entries(node.inputs)) {
       if (typeof value !== 'string' || !/aspect/i.test(field)) continue;
       const opts = comboOptions(info?.[node.class_type]?.input.required?.[field] ?? info?.[node.class_type]?.input.optional?.[field]);
-      if (opts?.some((o) => /^\d+(\.\d+)?:\d+/.test(o)) && !inputs.some((i) => i.type === 'aspect')) {
-        inputs.push({ id: 'aspect', type: 'aspect', node: id, field, label: msg('画面比例'), default: value, options: opts });
+      const looksLikeAspect = opts ? opts.some((o) => extractAspectRatio(o) !== null) : extractAspectRatio(value) !== null;
+      if (looksLikeAspect && !inputs.some((i) => i.type === 'aspect')) {
+        inputs.push({ id: 'aspect', type: 'aspect', node: id, field, label: msg('画面比例'), default: value, ...(opts ? { options: opts } : {}) });
+        aspectNodes.add(id);
       }
     }
   }
@@ -335,16 +339,97 @@ export function detectWorkflow(graph: ComfyApiGraph, info?: ObjectInfo): Omit<Wo
     if (!title || isLink(value) || taken.has(`${id}.value`)) continue;
     const type: WorkflowInput['type'] = typeof value === 'boolean' ? 'boolean' : typeof value === 'number' ? 'number' : 'text';
     const label = title.replace(/^(Int|Float|Boolean|String)\s*\((.+)\)$/i, '$2').trim() || title;
-    inputs.push({ id: uniqueParamId(label, inputs), type, node: id, field: 'value', label, default: value as string | number | boolean });
+    inputs.push({ id: uniqueNamedId(label, inputs, 'p_'), type, node: id, field: 'value', label, default: value as string | number | boolean });
   }
 
   // Output size from the first empty latent / image with plain width & height.
   const sizeNode =
-    tagged('size').find((id) => typeof graph[id].inputs.width === 'number') ??
+    tagged('size').find((id) => typeof graph[id].inputs.width === 'number' && typeof graph[id].inputs.height === 'number') ??
     ids.find((id) => /Empty.*Latent|^EmptyImage$/.test(graph[id].class_type) && typeof graph[id].inputs.width === 'number' && typeof graph[id].inputs.height === 'number');
   if (sizeNode) {
     inputs.push({ id: 'width', type: 'width', node: sizeNode, field: 'width', label: msg('宽'), default: graph[sizeNode].inputs.width as number });
     inputs.push({ id: 'height', type: 'height', node: sizeNode, field: 'height', label: msg('高'), default: graph[sizeNode].inputs.height as number });
+  }
+
+  // Megapixels and sibling resolution/scale parameters on aspect-selector nodes (or standalone scaler nodes when no width/height exist).
+  for (const inp of inputs) taken.add(`${inp.node}.${inp.field}`);
+  const fieldSpec = (classType: string, field: string) => {
+    const def = info?.[classType];
+    const spec = def?.input.required?.[field] ?? def?.input.optional?.[field];
+    const specType = spec && typeof spec[0] === 'string' ? (spec[0] as string) : undefined;
+    const meta = (spec?.[1] ?? {}) as { min?: number; max?: number; step?: number };
+    return { specType, meta, opts: comboOptions(spec) };
+  };
+  const addMegapixels = (id: string, field: string, value: number) => {
+    const { meta } = fieldSpec(graph[id].class_type, field);
+    inputs.push({
+      id: uniqueNamedId('megapixels', inputs),
+      type: 'number',
+      node: id,
+      field,
+      label: msg('清晰度（百万像素）'),
+      default: value,
+      min: meta.min ?? 0.1,
+      ...(meta.max !== undefined ? { max: meta.max } : {}),
+      step: meta.step ?? 0.1,
+    });
+    taken.add(`${id}.${field}`);
+  };
+  for (const id of aspectNodes) {
+    const node = graph[id];
+    for (const [field, value] of Object.entries(node.inputs)) {
+      if (isLink(value) || taken.has(`${id}.${field}`)) continue;
+      if (typeof value === 'number' && /^(?:target_|max_)?megapixels?$/i.test(field)) {
+        addMegapixels(id, field, value);
+        continue;
+      }
+      if (!/^(?:(?:base_|target_|max_)?resolution|long_side|short_side|scale(?:_factor)?|size)$/i.test(field)) continue;
+      const { specType, meta, opts } = fieldSpec(node.class_type, field);
+      if (typeof value === 'number') {
+        const step = meta.step ?? (specType === 'INT' ? 1 : undefined);
+        inputs.push({
+          id: uniqueNamedId(field, inputs),
+          type: 'number',
+          node: id,
+          field,
+          label: /scale/i.test(field) ? msg('放大倍数') : msg('分辨率'),
+          default: value,
+          ...(meta.min !== undefined ? { min: meta.min } : {}),
+          ...(meta.max !== undefined ? { max: meta.max } : {}),
+          ...(step !== undefined ? { step } : {}),
+        });
+        taken.add(`${id}.${field}`);
+      } else if (typeof value === 'string' && opts?.length) {
+        inputs.push({
+          id: uniqueNamedId(field, inputs),
+          type: 'select',
+          node: id,
+          field,
+          label: msg('分辨率'),
+          default: value,
+          options: opts,
+        });
+        taken.add(`${id}.${field}`);
+      }
+    }
+  }
+  if (!sizeNode && !inputs.some((i) => /megapixel/i.test(i.field) || i.id === 'megapixels')) {
+    const ordered = [
+      ...ids.filter((id) => /Resolution|Latent|Size|Scale/i.test(graph[id].class_type)),
+      ...ids.filter((id) => !/Resolution|Latent|Size|Scale/i.test(graph[id].class_type)),
+    ];
+    let found = false;
+    for (const id of ordered) {
+      if (found) break;
+      for (const [field, value] of Object.entries(graph[id].inputs)) {
+        if (isLink(value) || taken.has(`${id}.${field}`) || typeof value !== 'number') continue;
+        if (/^(?:target_|max_)?megapixels?$/i.test(field)) {
+          addMegapixels(id, field, value);
+          found = true;
+          break;
+        }
+      }
+    }
   }
 
   const outputCandidates = ids
@@ -376,8 +461,9 @@ export function detectWorkflow(graph: ComfyApiGraph, info?: ObjectInfo): Omit<Wo
   };
 }
 
-function uniqueParamId(label: string, inputs: WorkflowInput[]) {
-  const base = `p_${label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'param'}`;
+function uniqueNamedId(name: string, inputs: WorkflowInput[], prefix = '') {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'param';
+  const base = `${prefix}${slug}`;
   let id = base;
   for (let n = 2; inputs.some((i) => i.id === id); n++) id = `${base}_${n}`;
   return id;
@@ -499,7 +585,13 @@ function slug(s: string) {
 }
 
 /** Fills a copy of the graph with the canvas inputs. */
-export function buildCustom(wf: CustomWorkflow, req: Extract<TaskRequest, { op: 'custom' }>, files: CustomFiles, seed: number): BuiltWorkflow {
+export function buildCustom(
+  wf: CustomWorkflow,
+  req: Extract<TaskRequest, { op: 'custom' }>,
+  files: CustomFiles,
+  seed: number,
+  info?: ObjectInfo,
+): BuiltWorkflow {
   const graph: ComfyApiGraph = structuredClone(wf.graph);
   const set = (inp: WorkflowInput, value: unknown) => {
     const node = graph[inp.node];
@@ -535,13 +627,20 @@ export function buildCustom(wf: CustomWorkflow, req: Extract<TaskRequest, { op: 
   for (const s of of('seed')) set(s, seed % 4294967295);
 
   // Output size: keep the author's pixel budget, change the shape.
+  const requestedAspect = req.aspect?.trim() || undefined;
+  const explicitAspect = requestedAspect && requestedAspect !== 'auto' ? requestedAspect : undefined;
+  const first = files.images[0];
+  const validFirst =
+    first && Number.isFinite(first.width) && Number.isFinite(first.height) && first.width > 0 && first.height > 0 ? first : undefined;
+  const firstImageRatio = validFirst ? validFirst.width / validFirst.height : null;
   let size: { width: number; height: number } | undefined;
   const [w] = of('width');
   const [h] = of('height');
   if (w && h) {
     const baseW = Number(graph[w.node]?.inputs[w.field]) || 1024;
     const baseH = Number(graph[h.node]?.inputs[h.field]) || 1024;
-    const ratio = req.aspect && req.aspect !== 'auto' ? parseAspect(req.aspect) : files.images[0] ? files.images[0].width / files.images[0].height : null;
+    const rawRatio = explicitAspect ? parseStrictAspect(explicitAspect) : firstImageRatio;
+    const ratio = rawRatio !== null && Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : null;
     size = ratio ? sizeForAspect(ratio, (baseW * baseH) / 2 ** 20, 32) : { width: baseW, height: baseH };
     set(w, size.width);
     set(h, size.height);
@@ -549,20 +648,25 @@ export function buildCustom(wf: CustomWorkflow, req: Extract<TaskRequest, { op: 
 
   // Ratio dropdowns: pick the option closest to the requested (or first input's) shape.
   for (const a of of('aspect')) {
-    const wanted = req.aspect && req.aspect !== 'auto' ? parseAspect(req.aspect) : files.images[0] ? files.images[0].width / files.images[0].height : null;
-    if (!wanted || !a.options?.length) continue;
-    let best: string | undefined;
-    let bestDiff = Infinity;
-    for (const o of a.options) {
-      const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)/.exec(o);
-      if (!m) continue;
-      const diff = Math.abs(Math.log(Number(m[1]) / Number(m[2]) / wanted));
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        best = o;
+    const wanted = explicitAspect ? extractAspectRatio(explicitAspect)?.value ?? null : firstImageRatio;
+    const nodeClass = graph[a.node]?.class_type;
+    const options = a.options?.length
+      ? a.options
+      : nodeClass
+        ? comboOptions(info?.[nodeClass]?.input.required?.[a.field] ?? info?.[nodeClass]?.input.optional?.[a.field])
+        : undefined;
+    if (options?.length) {
+      if (explicitAspect && options.includes(explicitAspect)) set(a, explicitAspect);
+      else if (wanted && Number.isFinite(wanted) && wanted > 0) {
+        const best = matchAspectOption(options, wanted);
+        if (best) set(a, best);
+      }
+    } else if (explicitAspect) {
+      const current = graph[a.node]?.inputs[a.field];
+      if (typeof current === 'string' && parseStrictAspect(current) !== null && parseStrictAspect(explicitAspect) !== null) {
+        set(a, explicitAspect);
       }
     }
-    if (best) set(a, best);
   }
 
   for (const inp of wf.inputs) {
@@ -582,17 +686,34 @@ export function buildCustom(wf: CustomWorkflow, req: Extract<TaskRequest, { op: 
     set(inp, value);
   }
 
+  if (!size && (wf.kind === 'image' || wf.kind === 'video')) {
+    const [a] = of('aspect');
+    if (a) {
+      const rawAspect = graph[a.node]?.inputs[a.field];
+      const aspectRatio =
+        (typeof rawAspect === 'string' ? extractAspectRatio(rawAspect)?.value : undefined) ??
+        (explicitAspect ? extractAspectRatio(explicitAspect)?.value : undefined) ??
+        (firstImageRatio ?? undefined);
+      if (aspectRatio !== undefined && Number.isFinite(aspectRatio) && aspectRatio > 0) {
+        const rawMp = Number(graph[a.node]?.inputs.megapixels);
+        const mp = Number.isFinite(rawMp) && rawMp > 0 ? rawMp : wf.kind === 'video' ? 0.4 : 1;
+        const rawMult = Number(graph[a.node]?.inputs.multiple);
+        const multiple = Number.isFinite(rawMult) && rawMult >= 1 ? Math.round(rawMult) : 32;
+        size = sizeForAspect(aspectRatio, mp, multiple);
+      }
+    }
+  }
+
   // Keep results together in ComfyUI's output folder.
   for (const id of wf.outputs) {
     const node = graph[id];
     if (node && typeof node.inputs.filename_prefix === 'string') node.inputs.filename_prefix = `kynflow/${slug(wf.name)}`;
   }
 
-  const first = files.images[0];
   const expectedSize =
     size ??
-    (first
-      ? { width: first.width, height: first.height }
+    (validFirst
+      ? { width: validFirst.width, height: validFirst.height }
       : wf.kind === 'video'
         ? { width: 1280, height: 720 }
         : wf.kind === 'image'

@@ -148,6 +148,7 @@ export class TaskManager extends EventEmitter {
       { images: imageAssets.map(pending), videos: videoAssets.map(pending), mask: maskAsset && pending(maskAsset) },
       seed,
       this.getWorkflow,
+      req.op === 'custom' ? this.getObjectInfo() : undefined,
     );
 
     // Register right away so the client can see the task while inputs upload.
@@ -217,9 +218,9 @@ export class TaskManager extends EventEmitter {
     const mask = maskAsset ? await upload(maskAsset) : undefined;
     if (this.closed) throw new Error('TaskManager is closed');
     signal?.throwIfAborted();
-    const wf = buildWorkflow(req, { images, videos, mask }, seed, this.getWorkflow);
-    // Imported workflows name models as their author had them; use what this server has.
     const info = req.op === 'custom' ? this.getObjectInfo() : undefined;
+    const wf = buildWorkflow(req, { images, videos, mask }, seed, this.getWorkflow, info);
+    // Imported workflows name models as their author had them; use what this server has.
     if (info) fixModelPaths(wf.graph, info);
     job.graph = wf.graph;
     job.task.workflowVersion = createHash('sha256').update(JSON.stringify(wf.graph)).digest('hex');

@@ -27,6 +27,7 @@ import {
   type WorkflowLike,
 } from '../../shared/types.ts';
 import { GAP, boundsOf, displaySize, placeRow } from '../../shared/geometry.ts';
+import { workflowControlsAspect } from '../../shared/workflows.ts';
 import { publicAsset } from '../assets/store.ts';
 import {
   type BatchJob,
@@ -844,8 +845,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         }
         const images = inputMedia(deps, imageItems, 'image');
         const videos = inputMedia(deps, videoItems, 'video');
-        const controlsAspect =
-          (wf.inputs.some((i) => i.type === 'width') && wf.inputs.some((i) => i.type === 'height')) || wf.inputs.some((i) => i.type === 'aspect');
+        const controlsAspect = workflowControlsAspect(wf);
         const askedAspect = args.aspect?.trim();
         if (askedAspect && askedAspect !== 'auto' && !controlsAspect) {
           throw new Error(t('这个工作流不支持调整画面比例，请在编辑器里添加宽高或比例输入映射'));

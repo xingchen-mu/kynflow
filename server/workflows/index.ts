@@ -79,6 +79,7 @@ export function buildWorkflow(
   files: ResolvedFiles,
   seed: number,
   getWorkflow: (id: string) => CustomWorkflow | undefined,
+  info?: Parameters<typeof buildCustom>[4],
 ): BuiltWorkflow {
   const [first] = files.images;
   switch (req.op) {
@@ -86,7 +87,7 @@ export function buildWorkflow(
       const wf = getWorkflow(req.workflow);
       if (!wf) throw new RequestError(t('这个工作流已被删除'));
       try {
-        return buildCustom(wf, { ...req, prompt: clampText(req.prompt), negative: clampText(req.negative) }, { images: files.images, videos: files.videos ?? [], mask: files.mask }, seed);
+        return buildCustom(wf, { ...req, prompt: clampText(req.prompt), negative: clampText(req.negative) }, { images: files.images, videos: files.videos ?? [], mask: files.mask }, seed, info);
       } catch (err) {
         throw new RequestError((err as Error).message);
       }

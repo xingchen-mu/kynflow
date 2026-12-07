@@ -77,7 +77,7 @@ export async function generateFromComposer() {
       images: refs,
       videos,
       prompts,
-      aspect: composer.mode === 'image' ? composer.imageAspect : composer.mode === 'video' ? composer.videoAspect : 'auto',
+      aspect: composer.mode === 'video' ? composer.videoAspect : composer.imageAspect,
       count: composer.mode === 'video' ? Math.min(2, composer.count) : composer.count,
     });
     return;

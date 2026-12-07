@@ -1,7 +1,9 @@
 import type { CanvasItem } from '../../shared/types';
 import { IMAGE_LONG_SIDE, VIDEO_LONG_SIDE, inputIds } from './items';
 import { type Rect, displaySize, intersects, visibleRect } from '../../shared/geometry';
+import { resolveWorkflowAspect } from '../../shared/workflows';
 import { aspectValue } from '../generation/models';
+import { activeWorkflow } from '../workflows/actions';
 import { useStore } from '../store';
 import { t } from '../i18n';
 import { CARD_SIZE } from '../../shared/media';
@@ -89,11 +91,14 @@ function slotSize(source: CanvasItem) {
       : source.w > 0 && source.h > 0
         ? source.w / source.h
         : 1;
+  const wf = activeWorkflow();
   if (composer.mode === 'image') {
-    const ratio = aspectValue(composer.imageAspect) ?? srcRatio;
+    const aspect = wf ? resolveWorkflowAspect(wf, composer.imageAspect) : composer.imageAspect;
+    const ratio = aspectValue(aspect) ?? srcRatio;
     return displaySize(ratio, 1, IMAGE_LONG_SIDE);
   }
-  const ratio = aspectValue(composer.videoAspect) ?? srcRatio;
+  const aspect = wf ? resolveWorkflowAspect(wf, composer.videoAspect) : composer.videoAspect;
+  const ratio = aspectValue(aspect) ?? srcRatio;
   return displaySize(ratio, 1, VIDEO_LONG_SIDE);
 }
 

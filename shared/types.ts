@@ -80,7 +80,7 @@ export type TaskRequest =
       /** Asset ids for its video inputs, in order. */
       videos?: string[];
       mask?: string;
-      /** Only used when the workflow exposes width/height. */
+      /** Only used when the workflow exposes width/height or an aspect input. */
       aspect?: string;
       quality?: ImageQuality;
       /** Values for exposed parameters, by WorkflowInput.id. */

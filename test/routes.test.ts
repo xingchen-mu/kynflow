@@ -2,12 +2,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { get, request as httpRequest } from 'node:http';
+import { createServer, get, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import sharp from 'sharp';
-import type { AssetInfo, PresetInfo, Project, WorkflowDraft } from '../shared/types.ts';
+import type { AssetInfo, CustomWorkflow, PresetInfo, Project, WorkflowDraft } from '../shared/types.ts';
 import { SkillEngine } from '../server/agent/skills.ts';
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -253,6 +253,13 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
       assert.equal((await request('/api/workflows', 'POST', { workflow: { ...draft.workflow, capability } })).status, 400);
     }
     assert.equal((await request(`/api/workflows/${workflow.id}`, 'DELETE')).status, 200);
+    const krea = await (await request('/api/presets/tpl_krea2-turbo')).json();
+    const kreaDraftRes = await request('/api/workflows/draft', 'POST', { json: krea.graph, name: 'Krea2.json' });
+    assert.equal(kreaDraftRes.status, 200);
+    const kreaDraft: WorkflowDraft = await kreaDraftRes.json();
+    assert.ok(kreaDraft.workflow.inputs.some((input) => input.type === 'aspect' && input.node === '49'));
+    assert.ok(kreaDraft.workflow.inputs.some((input) => input.id === 'megapixels' && input.type === 'number' && input.node === '49'));
+    assert.equal(kreaDraft.workflow.capability?.constraints.controls_aspect, true);
     assert.equal((await request('/api/workflows/draft', 'POST', { json: { nodes: [], links: [] } })).status, 400);
     const settings = await request('/api/settings', 'PUT', { language: 'en', commercialOnly: true });
     assert.equal(settings.status, 200);
@@ -293,4 +300,106 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     assert.equal(blocked.status, 400);
     assert.match((await blocked.json()).error, /commercial/i);
   });
+});
+
+test('online workflow save hydrates missing aspect options from object_info and persists them', { timeout: 30_000 }, async (t) => {
+  const mockAspectOptions = ['1:1 (Square)', '9:16 (Portrait Widescreen)', '16:9 (Widescreen)'];
+  const mockComfy = createServer((req, res) => {
+    if (req.url === '/object_info') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ResolutionSelector: {
+          input: {
+            required: {
+              aspect_ratio: [mockAspectOptions],
+              megapixels: ['FLOAT', { default: 1, min: 0.2, max: 4, step: 0.1 }],
+            },
+          },
+        },
+      }));
+      return;
+    }
+    if (req.url === '/system_stats') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ system: { comfyui_version: '0.3.0', argv: [] }, devices: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockComfy.listen(0, '127.0.0.1', resolve));
+  const addr = mockComfy.address();
+  assert.ok(addr && typeof addr === 'object');
+  const dataDir = await mkdtemp(join(tmpdir(), 'kynflow-routes-online-'));
+  const server = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      HOST: '127.0.0.1',
+      PORT: '0',
+      DATA_DIR: dataDir,
+      COMFY_URL: `http://127.0.0.1:${addr.port}`,
+      ALLOWED_HOSTS: '',
+      AGENT_MODEL: 'missing/test',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  server.stdout.on('data', (chunk) => { output += chunk; });
+  server.stderr.on('data', (chunk) => { output += chunk; });
+  const exited = new Promise<void>((resolve) => server.once('exit', () => resolve()));
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill();
+      const timer = setTimeout(() => server.kill('SIGKILL'), 3000);
+      await exited;
+      clearTimeout(timer);
+    }
+    mockComfy.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockComfy.close(() => resolve()));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  for (let attempt = 0; attempt < 150 && !output.includes('kynflow server on'); attempt++) {
+    assert.equal(server.exitCode, null, output);
+    await pause(100);
+  }
+  const base = /kynflow server on (http:\/\/127\.0\.0\.1:\d+)/.exec(output)?.[1];
+  assert.ok(base, `Server did not start: ${output}`);
+  const request = (path: string, method = 'GET', body?: unknown) => fetch(base + path, {
+    method,
+    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  const krea = await (await request('/api/presets/tpl_krea2-turbo')).json();
+  const strippedInputs = (krea.inputs as CustomWorkflow['inputs']).map((inp) =>
+    inp.type === 'aspect' ? { ...inp, options: undefined } : inp,
+  );
+  const payload = { name: 'Krea2 Online', kind: krea.kind, graph: krea.graph, inputs: strippedInputs, outputs: krea.outputs };
+
+  const createdRes = await request('/api/workflows', 'POST', { workflow: payload });
+  assert.equal(createdRes.status, 200);
+  const created = (await createdRes.json()) as CustomWorkflow;
+  assert.deepEqual(created.inputs.find((i) => i.type === 'aspect')?.options, mockAspectOptions);
+  const createdDisk = JSON.parse(await readFile(join(dataDir, 'workflows', `${created.id}.json`), 'utf8')) as CustomWorkflow;
+  assert.deepEqual(createdDisk.inputs.find((i) => i.type === 'aspect')?.options, mockAspectOptions);
+
+  const updatedRes = await request(`/api/workflows/${created.id}`, 'PUT', { workflow: { ...payload, name: 'Krea2 Online Updated' } });
+  assert.equal(updatedRes.status, 200);
+  const updated = (await updatedRes.json()) as CustomWorkflow;
+  assert.deepEqual(updated.inputs.find((i) => i.type === 'aspect')?.options, mockAspectOptions);
+  const updatedDisk = JSON.parse(await readFile(join(dataDir, 'workflows', `${created.id}.json`), 'utf8')) as CustomWorkflow;
+  assert.deepEqual(updatedDisk.inputs.find((i) => i.type === 'aspect')?.options, mockAspectOptions);
+
+  const customOptions = ['1:1 (Square)', '4:3 (Standard)'];
+  const preservedRes = await request(`/api/workflows/${created.id}`, 'PUT', {
+    workflow: {
+      ...payload,
+      inputs: strippedInputs.map((inp) => (inp.type === 'aspect' ? { ...inp, options: customOptions } : inp)),
+    },
+  });
+  assert.equal(preservedRes.status, 200);
+  const preserved = (await preservedRes.json()) as CustomWorkflow;
+  assert.deepEqual(preserved.inputs.find((i) => i.type === 'aspect')?.options, customOptions);
 });

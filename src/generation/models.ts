@@ -1,5 +1,6 @@
 import { blockReason, isBlock } from '../../shared/licenses';
 import type { ImageModel, VideoModel } from '../../shared/types';
+import { parseStrictAspect } from '../../shared/workflows';
 import { list, t } from '../i18n';
 
 /** Why a tool cannot run, for menus and tooltips: a license block reads differently from a missing model. */
@@ -38,7 +39,4 @@ export const VIDEO_DURATIONS: Record<VideoModel, number[]> = {
   'minimax-ref': [3, 5, 8, 10],
 };
 
-export function aspectValue(aspect: string): number | null {
-  const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(aspect);
-  return m ? Number(m[1]) / Number(m[2]) : null;
-}
+export const aspectValue = parseStrictAspect;

@@ -4,6 +4,7 @@ import { blockReason, isBlock, licenseLabel } from '../../shared/licenses';
 import { CARD_SIZE, thumbUrl } from '../../shared/media';
 import { isMediaKind } from '../../shared/media';
 import { toScreen } from '../../shared/geometry';
+import { parseStrictAspect, resolveWorkflowAspect, workflowAspectChoices, workflowControlsAspect } from '../../shared/workflows';
 import type { MediaKind, WorkflowInput, WorkflowLike } from '../../shared/types';
 import { activeWorkflow, findWorkflow, promptOptional } from '../workflows/actions';
 import { composerReferences, generateFromComposer, promptSource } from './actions';
@@ -11,6 +12,7 @@ import { IMAGE_ASPECTS, IMAGE_MODELS, VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_MODE
 import { patchItem, select, setComposer, useStore } from '../store';
 import { Dropdown, type DropdownOption } from '../components/Dropdown';
 import { list, t } from '../i18n';
+import { applyNumberParamChange, clearNumberParamDraft, numberParamDisplayValue, type ParamDrafts } from './paramDrafts';
 
 const MANAGE = '__manage';
 const BROWSE = '__presets';
@@ -25,8 +27,7 @@ const KIND_LABEL: Record<MediaKind, string> = {
 };
 
 function AspectIcon({ aspect }: { aspect: string }) {
-  const m = /^(\d+):(\d+)$/.exec(aspect);
-  const r = m ? Number(m[1]) / Number(m[2]) : 1;
+  const r = parseStrictAspect(aspect) ?? 1;
   const w = r >= 1 ? 14 : 14 * r;
   const h = r >= 1 ? 14 / r : 14;
   return (
@@ -49,10 +50,22 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
   const params = wf.inputs.filter((i) => PARAM_TYPES.has(i.type));
   const values = useStore((s) => s.composer.params[wf.id]) ?? {};
   const [open, setOpen] = useState(false);
+  const [drafts, setDrafts] = useState<ParamDrafts>({});
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!open) return;
-    const close = (e: PointerEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    setDrafts({});
+  }, [wf.id]);
+  useEffect(() => {
+    if (!open) {
+      setDrafts({});
+      return;
+    }
+    const close = (e: PointerEvent) => {
+      const target = e.target;
+      if (ref.current?.contains(target as Node)) return;
+      if (target instanceof Element && target.closest('.dd-menu')) return;
+      setOpen(false);
+    };
     window.addEventListener('pointerdown', close, true);
     return () => window.removeEventListener('pointerdown', close, true);
   }, [open]);
@@ -61,7 +74,7 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
     const all = useStore.getState().composer.params;
     setComposer({ params: { ...all, [wf.id]: { ...(all[wf.id] ?? {}), [inp.id]: v } } });
   };
-  const changed = params.filter((p) => values[p.id] !== undefined && values[p.id] !== p.default).length;
+  const changed = params.filter((p) => values[p.id] !== undefined && values[p.id] !== '' && values[p.id] !== p.default).length;
   return (
     <div className="dd" ref={ref}>
       <button className={`dd-btn ${open ? 'open' : ''}`} onClick={() => setOpen((v) => !v)} title={t('工作流参数')}>
@@ -84,11 +97,20 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
                 ) : p.type === 'number' ? (
                   <input
                     type="number"
-                    value={v === undefined ? '' : Number(v)}
+                    value={numberParamDisplayValue(p.id, values, p.default, drafts)}
                     min={p.min}
                     max={p.max}
                     step={p.step ?? 'any'}
-                    onChange={(e) => e.target.value !== '' && setValue(p, Number(e.target.value))}
+                    onChange={(e) => {
+                      const current = useStore.getState().composer.params[wf.id] ?? {};
+                      const next = applyNumberParamChange(p.id, e.target.value, current, drafts);
+                      setDrafts(next.drafts);
+                      if (next.valuesChanged) {
+                        const all = useStore.getState().composer.params;
+                        setComposer({ params: { ...all, [wf.id]: next.values } });
+                      }
+                    }}
+                    onBlur={() => setDrafts((d) => clearNumberParamDraft(p.id, d))}
                   />
                 ) : (
                   <input type="text" value={String(v ?? '')} onChange={(e) => setValue(p, e.target.value)} />
@@ -96,7 +118,13 @@ function ParamsButton({ wf }: { wf: WorkflowLike }) {
               </label>
             );
           })}
-          <button className="param-reset" onClick={() => setComposer({ params: { ...useStore.getState().composer.params, [wf.id]: {} } })}>
+          <button
+            className="param-reset"
+            onClick={() => {
+              setDrafts({});
+              setComposer({ params: { ...useStore.getState().composer.params, [wf.id]: {} } });
+            }}
+          >
             {t('恢复默认')}
           </button>
         </div>
@@ -254,13 +282,16 @@ export function NodeGenerator() {
     { value: MANAGE, label: t('导入 / 管理工作流…'), action: true, section: t('我的工作流') },
   ];
 
-  const hasSize = wf ? wf.inputs.some((i) => i.type === 'width') : visual;
-  const aspect = isVideo ? composer.videoAspect : composer.imageAspect;
+  const hasSize = wf ? workflowControlsAspect(wf) : visual;
+  const rawAspect = isVideo ? composer.videoAspect : composer.imageAspect;
+  const fallbackAspects = isImage ? IMAGE_ASPECTS : VIDEO_ASPECTS;
+  const aspectChoices = wf ? workflowAspectChoices(wf, fallbackAspects) : fallbackAspects;
+  const aspect = wf ? resolveWorkflowAspect(wf, rawAspect) : rawAspect;
   const hasRef = refs.length > 0 && (wf || isImage || composer.videoModel !== 'minimax-ref');
   const autoLabel = wf ? (hasRef ? t('跟随输入图') : t('工作流默认')) : isImage ? t('跟随参考图') : t('跟随首帧');
   const aspectOptions: DropdownOption<string>[] = [
     { value: 'auto', label: autoLabel, desc: wf ? undefined : hasRef ? undefined : isImage ? t('没有参考图时为 1:1') : t('没有首帧时为 16:9') },
-    ...(isImage ? IMAGE_ASPECTS : VIDEO_ASPECTS).map((a) => ({ value: a, label: a })),
+    ...aspectChoices.map((a) => ({ value: a, label: a })),
   ];
   const aspectDisplay = aspect === 'auto' ? (hasRef ? t('自动') : wf ? t('默认') : isImage ? '1:1' : '16:9') : aspect;
   const durations = !wf && isVideo ? VIDEO_DURATIONS[composer.videoModel as keyof typeof VIDEO_DURATIONS] ?? VIDEO_DURATIONS.minimax : [];

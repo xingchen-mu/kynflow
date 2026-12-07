@@ -2,6 +2,7 @@ import type { AssetInfo, CanvasItem, WorkflowLike } from '../../shared/types';
 import { setWorkflows, useStore } from '../store';
 import { api } from '../lib/api';
 import { displaySize } from '../../shared/geometry';
+import { resolveWorkflowAspect, workflowDefaultAspectRatio } from '../../shared/workflows';
 import { aspectValue } from '../generation/models';
 import { CARD_SIZE } from '../../shared/media';import { IMAGE_LONG_SIDE, VIDEO_LONG_SIDE } from '../canvas/items';
 import { launch } from '../generation/tasks';
@@ -28,14 +29,15 @@ export async function runWorkflow(
 ) {
   const { composer } = get();
   const first = opts.images[0]?.asset;
-  const hasSize = wf.inputs.some((i) => i.type === 'width') && wf.inputs.some((i) => i.type === 'height');
-  const aspect = hasSize ? (opts.aspect ?? 'auto') : 'auto';
-  const widthInput = wf.inputs.find((i) => i.type === 'width');
-  const heightInput = wf.inputs.find((i) => i.type === 'height');
-  const defaultRatio = Number(widthInput?.default) / Number(heightInput?.default);
-  const ratio =
-    aspectValue(aspect) ??
-    (first ? first.width / first.height : Number.isFinite(defaultRatio) && defaultRatio > 0 ? defaultRatio : wf.kind === 'video' ? 16 / 9 : wf.kind === 'image' ? 1 : 1);
+  const aspect = resolveWorkflowAspect(wf, opts.aspect);
+  const defaultRatio = workflowDefaultAspectRatio(wf);
+  const firstRatio =
+    first && Number.isFinite(first.width) && Number.isFinite(first.height) && first.width > 0 && first.height > 0
+      ? first.width / first.height
+      : null;
+  const ratio = aspectValue(aspect) ?? firstRatio ?? defaultRatio ?? (wf.kind === 'video' ? 16 / 9 : 1);
+  const rawParams = composer.params[wf.id] ?? {};
+  const params = Object.fromEntries(Object.entries(rawParams).filter(([, v]) => v !== ''));
   const size =
     wf.kind === 'image'
       ? displaySize(ratio, 1, IMAGE_LONG_SIDE)
@@ -51,7 +53,7 @@ export async function runWorkflow(
       videos: (opts.videos ?? []).map((i) => i.asset!.id),
       mask: opts.mask?.id,
       aspect,
-      params: composer.params[wf.id] ?? {},
+      params,
     },
     kind: wf.kind,
     count: opts.count ?? 1,

@@ -3,6 +3,7 @@ import type { CustomWorkflow, WorkflowCapabilityInfo, WorkflowDraft } from '../.
 import type { WorkflowIssue } from '../../shared/types.ts';
 import { isMediaKind } from '../../shared/media.ts';
 import { checkWorkflow, detectWorkflow, graphIssues, listFields, parseWorkflowJson } from '../workflows/custom.ts';
+import { comboOptions } from '../workflows/models.ts';
 import { CAPABILITIES, resolveCapability } from '../workflows/capability.ts';
 import { RequestError } from '../workflows/index.ts';
 import { t } from '../i18n.ts';
@@ -64,8 +65,18 @@ export function registerWorkflowsRoutes(app: Hono, { workflows, capabilities }: 
     // Author choices survive, but constraints always follow the latest graph and input mapping.
     validateDeclaration(data.capability);
     const info = await capabilities.objectInfo();
-    const capability = resolveCapability(data, info, data.capability);
-    const wf = await workflows.save({ ...data, capability });
+    const inputs = info
+      ? data.inputs.map((inp) => {
+          if (inp.type !== 'aspect' || inp.options?.length) return inp;
+          const node = data.graph[inp.node];
+          const def = node ? info[node.class_type] : undefined;
+          const opts = comboOptions(def?.input.required?.[inp.field] ?? def?.input.optional?.[inp.field]);
+          return opts?.length ? { ...inp, options: opts } : inp;
+        })
+      : data.inputs;
+    const normalized = { ...data, inputs };
+    const capability = resolveCapability(normalized, info, data.capability);
+    const wf = await workflows.save({ ...normalized, capability });
     capabilities.invalidate();
     return wf;
   }
