@@ -142,7 +142,7 @@ export interface MemoryDetail {
 const empty = (): AgentMemory => ({ auto: true, entries: [], entities: [] });
 const activeSize = (entries: MemoryEntry[]) =>
   entries.filter(isActiveMemory).reduce((n, e) => n + e.text.length + (e.why?.length ?? 0), 0);
-const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\s，。,.、；;：:！!？?、"“”‘’()（）\[\]【】]/g, '');
+const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\s，。,.、；;：:！!？?"“”‘’()（）\[\]【】]/g, '');
 const same = (a: string, b: string) => normalize(a) === normalize(b);
 /** 0..1, or the default for where it came from. */
 const confidenceOf = (value: number | undefined, kind: MemorySource['kind']) =>

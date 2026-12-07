@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { AgentExtension } from '../../shared/types.ts';
@@ -75,9 +75,14 @@ function onPath(bin: string): boolean {
 /** Reads the client's config, skipping huge files we have no business loading. */
 function mentionsKynflow(file: string): boolean {
   try {
-    const stat = statSync(file);
-    if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return false;
-    return /kynflow/i.test(readFileSync(file, 'utf8'));
+    const fd = openSync(file, 'r');
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return false;
+      return /kynflow/i.test(readFileSync(fd, 'utf8'));
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return false;
   }

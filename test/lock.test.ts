@@ -26,9 +26,16 @@ test('a lock left by a server that is gone is taken over, and released on exit',
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).pid, process.pid);
   release();
   assert.equal(existsSync(file), false);
-  // A garbled lock counts as left behind too.
+});
+
+test('a garbled lock counts as left behind and is taken over', () => {
+  const dir = folder();
+  const file = join(dir, 'server.lock');
   writeFileSync(file, '{"pid":');
-  lockDataDir(dir, 9001)();
+  const release = lockDataDir(dir, 9001);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).pid, process.pid);
+  release();
+  assert.equal(existsSync(file), false);
 });
 
 test('a backend notices when the desktop app that started it is gone', async () => {
