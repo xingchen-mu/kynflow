@@ -673,7 +673,7 @@ export function buildCustom(
     if (!['number', 'text', 'select', 'boolean'].includes(inp.type)) continue;
     const raw = req.params?.[inp.id];
     if (raw === undefined || raw === '') continue;
-    let value: unknown = raw;
+    let value: unknown;
     if (inp.type === 'number') {
       let n = Number(raw);
       if (!Number.isFinite(n)) continue;

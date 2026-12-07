@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, platform, arch, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';

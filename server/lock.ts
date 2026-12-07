@@ -1,4 +1,5 @@
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { t } from './i18n.ts';
 
@@ -20,6 +21,29 @@ export function alive(pid: number): boolean {
 
 export class DataDirInUse extends Error {}
 
+const UNSUPPORTED_LINK = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+
+/** Atomically publishes the full lock payload so another starter never sees an empty file. */
+function claimLock(dir: string, file: string, payload: string) {
+  const tmp = join(dir, `.server.lock.${process.pid}.${randomBytes(6).toString('hex')}`);
+  try {
+    writeFileSync(tmp, payload, { flag: 'wx' });
+    try {
+      linkSync(tmp, file);
+    } catch (err) {
+      if (!UNSUPPORTED_LINK.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      const fd = openSync(file, 'wx');
+      try {
+        writeSync(fd, payload);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
 /**
  * Claims the data folder for this server and returns the release function. Two servers on one folder
  * each keep the task and asset indexes in memory and overwrite the other's on save: a backend the desktop
@@ -31,9 +55,7 @@ export function lockDataDir(dir: string, port: number): () => void {
   const file = join(dir, 'server.lock');
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const fd = openSync(file, 'wx');
-      writeSync(fd, JSON.stringify({ pid: process.pid, port, startedAt: Date.now() } satisfies LockInfo));
-      closeSync(fd);
+      claimLock(dir, file, JSON.stringify({ pid: process.pid, port, startedAt: Date.now() } satisfies LockInfo));
       let released = false;
       return () => {
         if (released) return;
