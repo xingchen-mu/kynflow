@@ -1,611 +1,137 @@
-import { access, copyFile, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nanoid } from 'nanoid';
-import { Agent, type AgentEvent, type AgentMessage, type AgentTool, type ThinkingLevel } from '@earendil-works/pi-agent-core';
+import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core';
 import {
-  type Api,
-  type ApiKeyAuth,
   type AssistantMessage,
   type ImageContent,
-  type Model,
-  type Models,
-  type Provider,
   type TSchema,
   type TextContent,
   type ToolResultMessage,
   type UserMessage,
   Type,
-  clampThinkingLevel,
-  createProvider,
 } from '@earendil-works/pi-ai';
-import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
-import type { AgentCommand, AgentContext, AgentEntry, AgentMemories, AgentMemory, AgentSessionInfo, AgentSessionList, MemoryPromotion, MemoryScope, AgentEventData, AgentPrompt, AgentQuestion, AgentStatus, AgentTodo, AgentUsage, AgentView, ApprovalMode, CanvasItem, Task } from '../../shared/types.ts';
-import { COMMAND_NAME, MAX_COMMANDS, MAX_COMMAND_PROMPT, builtinCommand } from '../../shared/commands.ts';
-import { type Lang, type Vars, msg } from '../../shared/i18n.ts';
+import type {
+  AgentCommand,
+  AgentContext,
+  AgentEntry,
+  AgentEventData,
+  AgentExperience,
+  AgentMemories,
+  AgentMemory,
+  AgentSessionList,
+  AgentSkillDetail,
+  AgentStatus,
+  AgentTask,
+  AgentTaskGraph,
+  AgentTraceEvent,
+  AgentView,
+  CanvasItem,
+  MemoryPromotion,
+  MemoryScope,
+  Task,
+  VisualCritique,
+} from '../../shared/types.ts';
 import { config } from '../config.ts';
 import { serverLang, t } from '../i18n.ts';
-import { parseEnvBool, type SettingsStore } from '../settings.ts';
+import { type SettingsStore } from '../settings.ts';
 import { RequestError } from '../workflows/index.ts';
-import { type CanvasDeps, ResultWriter, describeItem, readBoard } from './board.ts';
-import { speedNote } from './estimate.ts';
-import { SUMMARY_PROMPT, commercialRules, languageRule, systemPrompt } from './prompt.ts';
-import { type CanvasTool, type Json, type ToolContext, type ToolOutput, canvasTools } from './tools.ts';
-import { writeJson } from './write.ts';
-import { type MemoryHit, type MemoryOp, MemoryStore, describeMemory, memoryBlock, memoryPromotions } from './memory.ts';
+import { type CanvasDeps, ResultWriter, readBoard } from './board.ts';
 import { createEmbedder } from './embeddings.ts';
-import type { AgentExperience, AgentSkillDetail, AgentTask, AgentTaskGraph, AgentTraceEvent, VisualCritique, VisualDimension, AgentHarnessProfile, VisualCriterion } from '../../shared/types.ts';
-import { emptyTaskGraph, visualCriterionPass, changeTaskGraph, recoverTaskGraph, reconcileTaskGraph } from './task-graph.ts';
-import { SkillEngine, defaultSkillsRoot } from './skills.ts';
 import { ExperienceStore } from './experience.ts';
 import { harnessTools } from './harness-tools.ts';
-import { CRITIC_PROMPT, STRUCTURED_CRITIC_PROMPT, parseCritique, parseStructuredCritique } from './visual-critic.ts';
-import { ContextBuilder, contextBlock, estimateContextTokens } from './context-builder.ts';
-import { defaultValidators, validationSignature } from './verification.ts';
-import { toolSignal } from './tool-policy.ts';
-import { buildTaskContext, buildFocusedContext } from './context.ts';
+import { MemoryStore, describeMemory, memoryBlock, memoryPromotions } from './memory.ts';
+import { SUMMARY_PROMPT, commercialRules, languageRule } from './prompt.ts';
 import { rankWorkflows } from './router.ts';
-import { AgentTraceStore } from './trace/store.ts';
+import { SkillEngine, defaultSkillsRoot } from './skills.ts';
+import { changeTaskGraph, emptyTaskGraph, reconcileTaskGraph, recoverTaskGraph, visualCriterionPass } from './task-graph.ts';
+import { ToolExecutionError, toolFailure, type ToolFailure } from './tool-errors.ts';
+import { toolSignal } from './tool-policy.ts';
+import { type CanvasTool, type CritiqueRequest, type Json, type ToolContext, type ToolOutput, canvasTools } from './tools.ts';
 import { AgentTraceRecorder } from './trace/recorder.ts';
 import { traceError, traceValue } from './trace/redact.ts';
-import { RunController, productionRunLimits, type RunLimits } from './runtime/run-controller.ts';
-import { AgentSubmissions } from './runtime/submissions.ts';
+import { AgentTraceStore } from './trace/store.ts';
+import { defaultValidators, validationSignature } from './verification.ts';
+import { CRITIC_PROMPT, STRUCTURED_CRITIC_PROMPT, parseCritique, parseStructuredCritique } from './visual-critic.ts';
+import {
+  appendHarnessContext,
+  buildBoardContext,
+  buildHarnessContext,
+  buildStateNote,
+  buildSystemPrompt,
+} from './runtime/context-assembly.ts';
 import { AgentTaskEvents } from './runtime/events.ts';
+import {
+  assistantEntry,
+  clearOldToolUse,
+  compactError,
+  drainQueued,
+  editPrompts,
+  estimateSessionSize,
+  lastUsageSize,
+  latestImagesOnly,
+  paidTokens,
+  readMemoryUpdates,
+  recount,
+  resultEntry,
+  entriesOf,
+  sessionEntries,
+  summaryMessage,
+  textOf,
+  transcriptText,
+  userEntry,
+  userRow,
+  userWords,
+} from './runtime/messages.ts';
+import { ModelRuntime } from './runtime/models.ts';
 import { recoverOwnedOutputs } from './runtime/recovery.ts';
-import { ToolExecutionError, toolFailure, type ToolFailure } from './tool-errors.ts';
+import { RunController, productionRunLimits, type RunLimits } from './runtime/run-controller.ts';
+import { SessionStore, applySavedSession, hasUserMessage, resetSessionState } from './runtime/session-store.ts';
+import { AgentSubmissions } from './runtime/submissions.ts';
+import {
+  ACTIVE,
+  AGENT_APPROVAL,
+  type AgentHubOptions,
+  CLEAR_WORTH,
+  CONTEXT,
+  EVENT,
+  GENERATES,
+  ID,
+  KEEP_RESULTS,
+  KEEP_TURNS,
+  MAX_AUTO_RUNS,
+  MAX_ERROR_CHARS,
+  MAX_MESSAGE,
+  MEMORY_UPDATES,
+  QUIET,
+  REPEATABLE,
+  SAME_CALL_LIMIT,
+  SESSION_ID,
+  type Session,
+  TITLE_CHARS,
+  type ToolDetails,
+  type Watch,
+} from './runtime/types.ts';
 
-export interface AgentHubOptions {
-  models?: Models;
-  model?: string;
-  auxModel?: string;
-  compactAt?: number;
-  clearAt?: number;
-  /** Evaluation ablation; normal app sessions use enhanced. */
-  profile?: AgentHarnessProfile;
-  /** Stage-one control retains the original critic/context; normal sessions use targeted. */
-  enhancement?: 'legacy' | 'targeted';
-  /** Evaluation-only context ablation; production uses providers. */
-  contextMode?: 'focused' | 'providers';
-  generationEnvironment?: 'comfyui' | 'mock';
-  /** Runner-supplied environment contract; absent in normal application sessions. */
-  evaluationInstructions?: string;
-  budget?: RunLimits;
-  sessionGenerationLimit?: number;
-}
-
-export interface CritiqueRequest {
-  objective: string;
-  thresholds: Partial<Record<VisualDimension, number>>;
-  referenceIds: string[];
-  labels: string[];
-  images: { data: string; mimeType: string }[];
-  criteria?: VisualCriterion[];
-  coverage?: 'image' | 'sampled_video';
-}
-
-const DEFAULT_MODEL = 'deepseek/deepseek-flash';
-const THINKING = new Set<ThinkingLevel>(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-const ID = /^[\w-]{6,32}$/;
-/** What the page knew at send time, prepended to the user's words; stripped again for the panel. */
-const CONTEXT = /^<canvas_context(?: selection="([^"]*)")?>[\s\S]*?<\/canvas_context>\n*/;
-/** Something that happened without the user typing it (tasks finished, an approval); first line is for the panel. */
-const EVENT = /^<canvas_event>([\s\S]*)<\/canvas_event>$/;
-/** The condensed early part of a long conversation. */
-const SUMMARY = /^<canvas_summary>[\s\S]*<\/canvas_summary>$/;
-/** User turns (typed or events) kept word for word when a long conversation is condensed. */
-const KEEP_TURNS = 4;
-/** Context size (tokens of the last request) at which the early conversation is condensed, for large windows. */
-const COMPACT_AT = 100_000;
-/** The user's own messages carried word for word through condensing: each clipped, all within a budget. */
-const WORD_CHARS = 1500;
-const WORDS_BUDGET = 6000;
-const SAID = /<said>([\s\S]*?)<\/said>/g;
-const WORDS_HEAD = /\n*用户说过的原话（[^\n]*：\s*$/;
-/** The latest tool calls keep their results and arguments when old ones are cleared. */
-const KEEP_RESULTS = 6;
-/** Tool results and arguments shorter than this stay: little to gain. */
-const CLEAR_MIN_CHARS = 600;
-/** Clearing rebuilds the cache from the first message it changes: only done when it frees this much text. */
-const CLEAR_WORTH = 12_000;
-/** Starts what clearing leaves in place of a result or an argument. */
-const CLEARED = '[已清掉';
-/** Context length assumed for an OpenAI-compatible endpoint that does not say. */
-const CUSTOM_CONTEXT = 128_000;
-/** Runs started by finished tasks in a row, before it waits for the user. */
-const MAX_AUTO_RUNS = 40;
-const IMAGE_DROPPED = '[这张图片已从上下文中移除，需要时用 view_images 重新查看]';
-const MAX_MESSAGE = 8000;
-/** Selected items described in full in each message; the rest are listed by id. */
-const MAX_DESCRIBED = 20;
-/**
- * A tool called with the very same arguments this many times in a row means the model is going in
- * circles (it usually read something it already had). The call after that one is refused.
- */
-const SAME_CALL_LIMIT = 3;
-/** Tools that may be called again with the same arguments on purpose, e.g. while waiting for slow video. */
-const REPEATABLE = new Set(['wait_for_items']);
-const GENERATES = new Set(['generate_image', 'generate_video', 'batch_generate_images', 'batch_generate_videos', 'run_workflow']);
-/** Errors longer than this reach the model cut short; the whole text stays in the server log. */
-const MAX_ERROR_CHARS = 600;
-/** A conversation id: on disk it is the part after `<projectId>.`. */
-const SESSION_ID = /^[\w-]{4,32}$/;
-/** A conversation title in the history list. */
-const TITLE_CHARS = 30;
-
-/** Which conversation the board opens, and the ones kept in history. */
-interface SessionIndex {
-  version: 1;
-  current: { id: string; title: string; createdAt: number };
-  /** Newest first. Only conversations with a user message are here. */
-  items: AgentSessionInfo[];
-}
-
-/**
- * A tool error as the model should read it. Long ones (ffmpeg, ComfyUI) are cut: the start says what
- * broke, and the rest would only crowd out the work still to do.
- */
-export function compactError(message: string, limit = MAX_ERROR_CHARS): string {
-  const text = message.trim();
-  if (text.length <= limit) return text;
-  return `${text.slice(0, limit)}…\n${t('（后面的内容太长，没有带过来。先按前面说的改，不要用同样的参数重试。）')}`;
-}
-
-/** Drains both steering and follow-up queues in priority order without losing or duplicating messages. */
-export function drainQueued(agent: Agent): AgentMessage[] {
-  const first = agent.peekQueuedMessages();
-  if (!first.length) return [];
-  agent.clearSteeringQueue();
-  const after = agent.peekQueuedMessages();
-  agent.clearFollowUpQueue();
-  if (after.length === first.length && after.every((message, i) => message === first[i])) return first;
-  return [...first, ...after];
-}
-
-/** Total tokens of the latest non-error assistant response with recorded usage. */
-export function lastUsageSize(messages: AgentMessage[]): number | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role !== 'assistant' || m.stopReason === 'error' || !m.usage) continue;
-    const size = m.usage.input + m.usage.cacheRead + m.usage.cacheWrite + m.usage.output;
-    if (size > 0) return size;
-  }
-  return undefined;
-}
-
-interface Session {
-  projectId: string;
-  /** Which conversation of this board; files on disk are named after it. */
-  sessionId: string;
-  /** When this conversation started, as the history list shows it. */
-  createdAt: number;
-  /** A title the user gave; empty means it follows the first message. */
-  title: string;
-  agent: Agent;
-  /** From send() until the run settles; a message arriving meanwhile steers the run. */
-  running: boolean;
-  /** The current run, including its final save. */
-  done?: Promise<void>;
-  /** Board point at the center of the user's view when they last sent a message. */
-  view?: { x: number; y: number };
-  selection?: string[];
-  intent?: string;
-  /** Aborted (and replaced) when a message arrives mid-run. */
-  interrupt: AbortController;
-  /** Streaming text waiting to be pushed (batched, so a fast model does not flood the event stream). */
-  textTimer?: NodeJS.Timeout;
-  pendingText?: AgentEntry;
-  /** Tokens and estimated cost so far. */
-  usage: AgentUsage;
-  /** Panel rows of the part of the conversation that was condensed into a summary. */
-  archived: AgentEntry[];
-  /** Runs started by finished tasks since the user last wrote. */
-  autoRuns: number;
-  /** Tool calls of the current run, as `tool:arguments`, to spot a model going in circles. */
-  calls: string[];
-  /** The commercial-only setting the model was last told about. */
-  commercial: boolean;
-  /** The interface language the model was last told to answer in. */
-  lang: Lang;
-  /** The assistant's to-do list for the task at hand, as the panel shows it. */
-  todos: AgentTodo[];
-  taskGraph: AgentTaskGraph;
-  activeSkills: string[];
-  activeSkillsScope?: string;
-  trace: AgentTraceEvent[];
-  traceDropped: number;
-  generationClaims: Set<string>;
-  runId?: string;
-  runStartedAt?: number;
-  controller?: RunController;
-  approvalControllers: Set<RunController>;
-  generationReservations: number;
-  toolFailures: Map<string, ToolFailure>;
-  /** Plan mode: only reading and proposing until the user accepts a plan. */
-  plan: boolean;
-  /** The user switched plan mode off since the model last heard: the next message says so. */
-  planOff?: boolean;
-  /** Per user message (by timestamp): the board snapshot taken as it was sent, and the to-do list then. */
-  checkpoints: Record<string, { snapshot: string; todos: AgentTodo[]; taskGraph?: AgentTaskGraph; activeSkills?: string[]; activeSkillsScope?: string }>;
-  /** Condensed or cleared since the last request, whose size no longer says how full the context is. */
-  contextStale?: boolean;
-  /** The user edited the memory since the model last read it: the next message carries it. */
-  memoryNotice?: boolean;
-  harnessMemoryCache?: { key: string; hits: MemoryHit[] };
-  lastTaskGraphJson?: string;
-}
-
-/** A batch the agent asked to hear about when it finishes (kept on disk, so a restart does not lose it). */
-interface Watch {
-  projectId: string;
-  sessionId?: string;
-  runId?: string;
-  what: string;
-  items: { id: string; name?: string; taskId: string }[];
-}
-
-interface ToolDetails {
-  summary?: string;
-  failure?: ToolFailure;
-  items?: string[];
-  taskBinding?: { id: string; attempt: number };
-  /** `replaced`: a newer card of the same tool took its place before the user answered. */
-  approval?: {
-    title: string;
-    detail: string;
-    state: 'pending' | 'approved' | 'rejected' | 'replaced';
-    payload: Json;
-    frames?: string[];
-    since?: number;
-    confirm?: string;
-    reject?: string;
-    body?: string;
-    prompts?: AgentPrompt[];
-  };
-  question?: AgentQuestion;
-}
-
-const AGENT_APPROVAL = '__kynflow_agent_approval';
-
-/**
- * The user's edits to the prompts on a card, written into the work it holds: `jobs[i].prompt` of a batch, or
- * `prompt` of a single call. Returns each changed prompt as the model should hear of it.
- */
-function editPrompts(target: Json, shown: AgentPrompt[], given: string[]): string[] {
-  if (!target || typeof target !== 'object' || Array.isArray(target)) return [];
-  const jobs = Array.isArray(target.jobs) ? (target.jobs as { prompt?: Json; name?: Json }[]) : undefined;
-  const out: string[] = [];
-  shown.forEach((p, i) => {
-    const text = typeof given[i] === 'string' ? given[i].trim().slice(0, 8000) : '';
-    if (!text || text === p.text) return;
-    if (jobs) {
-      // Prompts are listed for the jobs that have one, in order.
-      const job = jobs.filter((j) => typeof j.prompt === 'string' && j.prompt.trim())[i];
-      if (!job) return;
-      job.prompt = text;
-    } else if (i === 0 && typeof target.prompt === 'string') target.prompt = text;
-    else return;
-    out.push(`${p.label ? `${p.label}：` : ''}${text}`);
-  });
-  return out;
-}
-
-/** What condensing found worth remembering, after the summary. */
-const MEMORY_UPDATES = /<memory_updates>([\s\S]*?)<\/memory_updates>/;
-
-/** The memory changes a summary ends with; `malformed` says the block was there but could not be read. */
-export function readMemoryUpdates(text: string): { ops: MemoryOp[]; malformed: boolean } {
-  const m = MEMORY_UPDATES.exec(text);
-  if (!m) return { ops: [], malformed: false };
-  let list: unknown;
-  try {
-    list = JSON.parse(m[1].trim() || '[]');
-  } catch {
-    return { ops: [], malformed: true };
-  }
-  if (!Array.isArray(list)) return { ops: [], malformed: true };
-  const ops = list
-    .filter((o): o is Record<string, unknown> => Boolean(o) && typeof o === 'object')
-    .filter(
-      (o) =>
-        (o.action === 'add' || o.action === 'update' || o.action === 'delete') &&
-        (o.scope === 'series' || o.scope === 'board' || o.scope === 'user'),
-    )
-    .slice(0, 20)
-    .map((o) => ({
-      action: o.action as MemoryOp['action'],
-      scope: o.scope as MemoryScope,
-      ...(typeof o.id === 'string' ? { id: o.id } : {}),
-      ...(typeof o.type === 'string' ? { type: o.type as MemoryOp['type'] } : {}),
-      ...(typeof o.text === 'string' ? { text: o.text } : {}),
-      ...(typeof o.why === 'string' ? { why: o.why } : {}),
-      ...(typeof o.confidence === 'number' && o.confidence >= 0 && o.confidence <= 1 ? { confidence: o.confidence } : {}),
-    }));
-  return { ops, malformed: false };
-}
-
-/** The ops only, for callers that do not care whether the block was well-formed. */
-export function memoryUpdates(text: string): MemoryOp[] {
-  return readMemoryUpdates(text).ops;
-}
-
-/** Tools without a row in the panel: the to-do list shows on its own. */
-const QUIET = new Set(['update_todos']);
-
-/** Saved /commands as given by the page: names unique and not a built-in's, prompts not empty. */
-export function checkCommands(list: unknown): AgentCommand[] {
-  if (!Array.isArray(list)) throw new RequestError(t('请求格式错误'));
-  if (list.length > MAX_COMMANDS) throw new RequestError(t('最多 {n} 个命令', { n: MAX_COMMANDS }));
-  const seen = new Set<string>();
-  return list.map((c: { name?: unknown; prompt?: unknown }) => {
-    const name = String(c?.name ?? '').trim().replace(/^\//, '');
-    const prompt = String(c?.prompt ?? '').trim().slice(0, MAX_COMMAND_PROMPT);
-    if (!COMMAND_NAME.test(name)) throw new RequestError(t('命令名「{name}」不能有空格或斜杠，最长 20 个字', { name }));
-    if (builtinCommand(name)) throw new RequestError(t('「{name}」是内置命令，换个名字', { name }));
-    if (seen.has(name.toLowerCase())) throw new RequestError(t('有两个命令都叫「{name}」', { name }));
-    if (!prompt) throw new RequestError(t('命令「{name}」的内容是空的', { name }));
-    seen.add(name.toLowerCase());
-    return { name, prompt };
-  });
-}
-
-const ACTIVE = new Set(['queued', 'running']);
-
-/**
- * AGENT_BASE_URL: any OpenAI-compatible endpoint (豆包、百炼、Ollama、vLLM…), with AGENT_MODEL naming the model there.
- * pi-ai trims each request's max tokens to what the context window leaves, so the window has to be the server's real one.
- */
-function customProvider(
-  baseUrl: string,
-  modelId: string,
-  apiKey: string | undefined,
-  opts: { vision: boolean; reasoning: boolean; contextWindow?: number },
-  providerId = 'custom',
-): Provider {
-  const model: Model<'openai-completions'> = {
-    id: modelId,
-    name: modelId,
-    api: 'openai-completions',
-    provider: providerId,
-    baseUrl,
-    reasoning: opts.reasoning,
-    input: opts.vision ? ['text', 'image'] : ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: opts.contextWindow ?? CUSTOM_CONTEXT,
-    // Thinking shares the output budget with the answer.
-    maxTokens: opts.reasoning ? 32_768 : 8192,
-  };
-  return createProvider({
-    id: providerId,
-    name: modelId,
-    baseUrl,
-    auth: {
-      apiKey: {
-        name: 'API key',
-        resolve: async ({ signal }) => {
-          signal.throwIfAborted();
-          return apiKey ? { auth: { apiKey }, source: 'settings' } : undefined;
-        },
-      } satisfies ApiKeyAuth,
-    },
-    models: [model],
-    api: openAICompletionsApi(),
-  });
-}
-
-const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}…` : s);
-
-function textOf(content: string | (TextContent | ImageContent)[]): string {
-  return typeof content === 'string' ? content : content.map((c) => (c.type === 'text' ? c.text : '')).join('');
-}
-
-function hasImage(m: AgentMessage): boolean {
-  return (m.role === 'toolResult' || m.role === 'user') && typeof m.content !== 'string' && m.content.some((c) => c.type === 'image');
-}
-
-function withoutImages(m: AgentMessage): AgentMessage {
-  if (!hasImage(m) || (m.role !== 'toolResult' && m.role !== 'user') || typeof m.content === 'string') return m;
-  const content = m.content.map((c): TextContent | ImageContent => (c.type === 'image' ? { type: 'text', text: IMAGE_DROPPED } : c));
-  return { ...m, content } as AgentMessage;
-}
-
-/** Images cost tokens on every request: keep only the latest batch, and only while the run that looked at it lasts. */
-async function latestImagesOnly(messages: AgentMessage[]): Promise<AgentMessage[]> {
-  const last = messages.findLastIndex(hasImage);
-  if (last < 0) return messages;
-  const keep = last > messages.findLastIndex((m) => m.role === 'user' && !hasImage(m)) ? last : -1;
-  return messages.map((m, i) => (i === keep ? m : withoutImages(m)));
-}
-
-/**
- * Tokens the panel counts: all but cache reads. A long conversation re-reads the whole context from the
- * cache on every request, at a sliver of the price; counted in, millions of tokens would cost a few cents.
- */
-function paidTokens(u: AssistantMessage['usage'] | undefined): number {
-  return u ? u.input + u.output + u.cacheWrite : 0;
-}
-
-function usageOf(messages: AgentMessage[]): AgentUsage {
-  const usage = { tokens: 0, cost: 0 };
-  for (const m of messages) {
-    if (m.role !== 'assistant') continue;
-    usage.tokens += paidTokens(m.usage);
-    usage.cost += m.usage?.cost?.total ?? 0;
-  }
-  return usage;
-}
-
-/**
- * Saves before version 3 counted cache reads in. The messages still there are recounted; the condensed
- * part, whose messages are gone, keeps the share of cache reads the rest of the conversation had.
- */
-function recount(saved: AgentUsage, messages: AgentMessage[]): AgentUsage {
-  const assistant = messages.filter((m) => m.role === 'assistant');
-  const all = assistant.reduce((n, m) => n + (m.usage?.totalTokens ?? 0), 0);
-  const paid = assistant.reduce((n, m) => n + paidTokens(m.usage), 0);
-  const gone = Math.max(0, saved.tokens - all);
-  return { tokens: Math.round(paid + gone * (all ? paid / all : 1)), cost: saved.cost };
-}
-
-/**
- * When to condense: well inside the model's window, since a run adds tool results and images before the
- * next check, and the summary request itself has to fit.
- */
-export function compactThreshold(contextWindow: number | undefined): number {
-  return contextWindow && contextWindow > 0 ? Math.min(COMPACT_AT, Math.floor(contextWindow * 0.6)) : COMPACT_AT;
-}
-
-/** The early conversation as plain text for the summary (long parts clipped to `max` characters in all). */
-function transcriptText(messages: AgentMessage[], max: number): string {
-  const lines: string[] = [];
-  for (const m of messages) {
-    if (m.role === 'user') {
-      const text = textOf(m.content).trim();
-      lines.push(SUMMARY.test(text) ? `【之前的整理】${summaryText(text)}` : `【用户】${clip(text, 2000)}`);
-    }
-    else if (m.role === 'toolResult') lines.push(`【结果】${clip(textOf(m.content), 800)}`);
-    else if (m.role === 'assistant') {
-      for (const c of m.content) {
-        if (c.type === 'text' && c.text.trim()) lines.push(`【助手】${clip(c.text.trim(), 2000)}`);
-        if (c.type === 'toolCall') lines.push(`【调用 ${c.name}】${clip(JSON.stringify(c.arguments), 600)}`);
-      }
-    }
-  }
-  return clip(lines.join('\n'), max);
-}
-
-/** A summary message without its tags and the user's words carried in it. */
-function summaryText(message: string): string {
-  return message.replace(/^<canvas_summary>\n?/, '').replace(/\n?<\/canvas_summary>$/, '').replace(SAID, '').replace(WORDS_HEAD, '').trim();
-}
-
-/**
- * What the user typed in these messages, oldest first, without the board context: those words are what
- * a summary loses most easily, and the events that resume a long batch would otherwise push them out.
- */
-function userWords(messages: AgentMessage[]): string[] {
-  const words: string[] = [];
-  for (const m of messages) {
-    if (m.role !== 'user') continue;
-    const raw = textOf(m.content).trim();
-    if (SUMMARY.test(raw)) words.push(...[...raw.matchAll(SAID)].map((x) => x[1].trim()));
-    else if (!EVENT.test(raw)) words.push(raw.replace(CONTEXT, '').trim());
-  }
-  return words.filter(Boolean).map((w) => clip(w, WORD_CHARS));
-}
-
-/** The summary as the model reads it: the condensed text, then the user's first words and as many recent ones as fit. */
-function summaryMessage(summary: string, words: string[]): string {
-  const keep = new Set<number>(words.length ? [0] : []);
-  let used = words[0]?.length ?? 0;
-  for (let i = words.length - 1; i > 0 && used + words[i].length <= WORDS_BUDGET; i--) {
-    keep.add(i);
-    used += words[i].length;
-  }
-  const skipped = words.length - keep.size;
-  const said = words.filter((_, i) => keep.has(i)).map((w) => `<said>${w}</said>`);
-  const quoted = said.length
-    ? `\n\n用户说过的原话（按时间顺序，长的截断了${skipped ? `；中间有 ${skipped} 条没列出，要点在上面的整理里` : ''}）：\n${said.join('\n')}`
-    : '';
-  return `<canvas_summary>\n${summary}${quoted}\n</canvas_summary>`;
-}
-
-/** Long strings anywhere in a tool call's arguments, replaced by their length. */
-function clearArgs(value: unknown): { value: unknown; freed: number } {
-  if (typeof value === 'string') {
-    if (value.length <= CLEAR_MIN_CHARS || value.startsWith(CLEARED)) return { value, freed: 0 };
-    const line = `${CLEARED} ${value.length} 字，原文在画布上]`;
-    return { value: line, freed: value.length - line.length };
-  }
-  if (!value || typeof value !== 'object') return { value, freed: 0 };
-  let freed = 0;
-  const each = (v: unknown) => {
-    const r = clearArgs(v);
-    freed += r.freed;
-    return r.value;
-  };
-  const out = Array.isArray(value) ? value.map(each) : Object.fromEntries(Object.entries(value).map(([k, v]) => [k, each(v)]));
-  return { value: out, freed };
-}
-
-/**
- * Old tool results and long tool arguments, each replaced by a line saying what was there (what Anthropic
- * calls context editing): the board can be read again, and notes and prompts are on it. The last `keep`
- * calls stay whole, and so do errors, which the panel shows. `cleared`: places changed; `freed`: characters.
- */
-export function clearOldToolUse(messages: AgentMessage[], keep = KEEP_RESULTS, protectIds?: ReadonlySet<string>): { messages: AgentMessage[]; freed: number; cleared: number } {
-  const calls = messages.flatMap((m) => (m.role === 'assistant' ? m.content.flatMap((c) => (c.type === 'toolCall' ? [c.id] : [])) : []));
-  const kept = new Set(keep > 0 ? calls.slice(-keep) : []);
-  if (protectIds) for (const id of protectIds) kept.add(id);
-  let freed = 0;
-  let cleared = 0;
-  const out = messages.map((m): AgentMessage => {
-    if (m.role === 'toolResult') {
-      const text = textOf(m.content);
-      if (kept.has(m.toolCallId) || m.isError || text.length <= CLEAR_MIN_CHARS || text.startsWith(CLEARED)) return m;
-      const line = `${CLEARED}较早的 ${m.toolName} 结果，${text.length} 字，需要时重新调用]`;
-      freed += text.length - line.length;
-      cleared++;
-      return { ...m, content: [{ type: 'text', text: line }] };
-    }
-    if (m.role !== 'assistant') return m;
-    let changed = false;
-    const content = m.content.map((c) => {
-      if (c.type !== 'toolCall' || kept.has(c.id)) return c;
-      const r = clearArgs(c.arguments);
-      if (!r.freed) return c;
-      freed += r.freed;
-      cleared++;
-      changed = true;
-      return { ...c, arguments: r.value as typeof c.arguments };
-    });
-    return changed ? { ...m, content } : m;
-  });
-  return { messages: out, freed, cleared };
-}
-
-function userEntry(m: UserMessage): AgentEntry {
-  const raw = textOf(m.content);
-  const event = EVENT.exec(raw.trim());
-  if (event) return { kind: 'event', id: `u${m.timestamp}`, text: event[1].trim().split('\n')[0], at: m.timestamp };
-  if (SUMMARY.test(raw.trim())) return { kind: 'event', id: `u${m.timestamp}`, text: t('较早的对话已整理成摘要，助手按摘要继续'), detail: summaryText(raw.trim()), at: m.timestamp };
-  const selection = CONTEXT.exec(raw)?.[1]?.split(',').filter(Boolean) ?? [];
-  return { kind: 'user', id: `u${m.timestamp}`, text: raw.replace(CONTEXT, ''), ...(selection.length ? { selection } : {}), at: m.timestamp };
-}
-
-function assistantEntry(m: AssistantMessage): AgentEntry | undefined {
-  const text = m.content
-    .map((c) => (c.type === 'text' ? c.text : ''))
-    .join('')
-    .trim();
-  const error = m.stopReason === 'error' ? (m.errorMessage ?? t('模型调用失败')) : m.stopReason === 'aborted' ? t('已停止') : undefined;
-  if (!text && !error) return undefined;
-  return { kind: 'assistant', id: `a${m.timestamp}`, text, ...(error ? { error } : {}), at: m.timestamp };
-}
-
-/** The first thing the user asked, for the history list; events and summaries do not name a conversation. */
-function sessionTitle(messages: AgentMessage[]): string {
-  for (const m of messages) {
-    if (m.role !== 'user') continue;
-    const raw = textOf(m.content).replace(CONTEXT, '').trim();
-    if (!raw || EVENT.test(raw) || SUMMARY.test(raw)) continue;
-    const line = raw.replace(/\s+/g, ' ');
-    return line.length > TITLE_CHARS ? `${line.slice(0, TITLE_CHARS)}…` : line;
-  }
-  return t('新对话');
-}
+export type { AgentHubOptions } from './runtime/types.ts';
+export type { CritiqueRequest } from './tools/types.ts';
+export {
+  checkCommands,
+  clearOldToolUse,
+  compactError,
+  compactThreshold,
+  drainQueued,
+  lastUsageSize,
+  memoryUpdates,
+  readMemoryUpdates,
+} from './runtime/messages.ts';
 
 /** Lets the canvas agent run on any pi-ai model; one conversation per board. */
 export class AgentHub {
-  private state!: Omit<AgentStatus, 'reason'> & { issue?: [string, Vars?] };
-
-  /** Whether the assistant can run, with the reason in the server's current language. */
-  get status(): AgentStatus {
-    const { issue, ...rest } = this.state;
-    return { ...rest, ...(issue ? { reason: t(issue[0], issue[1]) } : {}) };
-  }
   private readonly dir = join(config.dataDir, 'agent');
-  private readonly commandsFile = join(this.dir, 'commands.json');
+  private readonly store = new SessionStore(this.dir);
+  private readonly modelRuntime: ModelRuntime;
   private memory = new MemoryStore(this.dir);
   private memoryVersion = 0;
   private readonly traceStore = new AgentTraceStore(join(this.dir, 'traces'));
@@ -617,43 +143,29 @@ export class AgentHub {
   /** Sessions once open. */
   private readonly live = new Map<string, Session>();
   private watches: Watch[] = [];
-  private readonly watchFile: string;
-  /** Context size (tokens of the last request) at which the early conversation is condensed. */
-  private compactAt = COMPACT_AT;
-  private clearAt = Math.floor(COMPACT_AT / 2);
-  private models: Models;
-  private model?: Model<Api>;
-  private auxModel?: Model<Api>;
-  private auxVision = false;
-  private auxReady = false;
-  private thinking!: ThinkingLevel;
-  private vision = false;
-  private approvalMode: ApprovalMode = 'risky';
   private readonly tools: CanvasTool[];
   private readonly labels: Map<string, CanvasTool>;
   private readonly resultWriter: ResultWriter;
   private readonly opts: AgentHubOptions;
-  private readonly settings?: SettingsStore;
   private readonly submissions = new AgentSubmissions();
   private readonly runLimits: RunLimits;
   private readonly sessionGenerationLimit: number;
 
-  private get criticModel(): Model<Api> | undefined {
-    return this.auxModel && this.auxReady && this.auxVision ? this.auxModel : this.vision ? this.model : undefined;
+  /** Whether the assistant can run, with the reason in the server's current language. */
+  get status(): AgentStatus {
+    return this.modelRuntime.status;
   }
 
-  private get canCritique(): boolean {
-    return Boolean(this.criticModel);
+  private get model() {
+    return this.modelRuntime.model;
   }
 
-  private get summaryModel(): Model<Api> | undefined {
-    return this.auxModel && this.auxReady ? this.auxModel : this.model;
+  private get thinking() {
+    return this.modelRuntime.thinking;
   }
 
-  private toolAllowed(tool: CanvasTool): boolean {
-    if (!tool.vision) return true;
-    if (tool.name === 'visual_critic') return this.canCritique;
-    return this.vision;
+  private get compactAt() {
+    return this.modelRuntime.compactAt;
   }
 
   constructor(
@@ -661,19 +173,16 @@ export class AgentHub {
     private readonly emit: (e: AgentEventData) => void,
     /** For tests: another model collection and "provider/model", and when to clear old tool use and condense. */
     opts: AgentHubOptions = {},
-    settings?: SettingsStore,
+    private readonly settings?: SettingsStore,
   ) {
     this.opts = opts;
     this.runLimits = { ...productionRunLimits(), ...opts.budget };
     this.sessionGenerationLimit = opts.sessionGenerationLimit ?? Number(process.env.AGENT_SESSION_MAX_GENERATIONS ?? 128);
     if (!Number.isSafeInteger(this.sessionGenerationLimit) || this.sessionGenerationLimit < 0) throw new Error('Invalid AGENT_SESSION_MAX_GENERATIONS');
-    this.settings = settings;
-    this.watchFile = join(this.dir, 'watches.json');
     const embedder = createEmbedder(settings?.agentConfig().embedding);
     this.memory = new MemoryStore(this.dir, embedder);
     this.skills.setEmbedder(embedder);
     this.experience.setEmbedder(embedder);
-    this.models = opts.models ?? builtinModels();
     const guarded = { ...deps, tasks: this.submissions.guard(deps.tasks) };
     this.resultWriter = new ResultWriter(guarded);
     const baseTools = canvasTools(guarded, this.resultWriter);
@@ -681,93 +190,21 @@ export class AgentHub {
       ? [...baseTools.filter((tool) => tool.name !== 'read_guide'), ...harnessTools(guarded, this.skills, this.experience, opts.enhancement)]
       : baseTools;
     this.labels = new Map(this.tools.map((t) => [t.name, t]));
-    this.configureModel();
+    this.modelRuntime = new ModelRuntime(opts, settings);
     deps.tasks.on('task', (t: Task) => this.onTask(t));
-    this.setModelState();
-  }
-
-  private configureModel() {
-    const cfg = this.settings?.agentConfig() ?? {
-      model: this.opts.model ?? (process.env.AGENT_MODEL?.trim() || DEFAULT_MODEL),
-      baseUrl: process.env.AGENT_BASE_URL?.trim() || undefined,
-      apiKey: process.env.AGENT_API_KEY?.trim() || undefined,
-      vision: parseEnvBool(process.env.AGENT_VISION, true),
-      thinking: process.env.AGENT_THINKING?.trim() || 'low',
-      approvalMode: 'risky' as const,
-      contextWindow: Number(process.env.AGENT_CONTEXT_WINDOW) || undefined,
-      reasoning: process.env.AGENT_REASONING === '1',
-    };
-    const models = this.opts.models ?? builtinModels();
-    let name = cfg.model;
-    if (cfg.baseUrl && !this.opts.models) {
-      (models as ReturnType<typeof builtinModels>).setProvider(customProvider(cfg.baseUrl, name, cfg.apiKey, cfg));
-      name = `custom/${name}`;
-    }
-    const auxCfg = cfg.aux ?? (this.opts.auxModel
-      ? { model: this.opts.auxModel, vision: true }
-      : process.env.AGENT_AUX_MODEL?.trim()
-        ? {
-            model: process.env.AGENT_AUX_MODEL.trim(),
-            baseUrl: process.env.AGENT_AUX_BASE_URL?.trim() || undefined,
-            apiKey: process.env.AGENT_AUX_API_KEY?.trim() || undefined,
-            vision: parseEnvBool(process.env.AGENT_AUX_VISION, true),
-          }
-        : undefined);
-    let auxName = auxCfg?.model;
-    if (auxCfg?.baseUrl && !this.opts.models) {
-      (models as ReturnType<typeof builtinModels>).setProvider(
-        customProvider(auxCfg.baseUrl, auxName!, auxCfg.apiKey, { vision: auxCfg.vision, reasoning: false }, 'custom-aux'),
-      );
-      auxName = `custom-aux/${auxName}`;
-    }
-    this.models = models;
-    const slash = name.indexOf('/');
-    this.model = slash > 0 ? this.models.getModel(name.slice(0, slash), name.slice(slash + 1)) : undefined;
-    this.vision = Boolean(cfg.vision) && Boolean(this.model?.input.includes('image'));
-    const auxSlash = auxName ? auxName.indexOf('/') : -1;
-    this.auxModel = auxName && auxSlash > 0 ? this.models.getModel(auxName.slice(0, auxSlash), auxName.slice(auxSlash + 1)) : undefined;
-    this.auxVision = Boolean(auxCfg?.vision) && Boolean(this.auxModel?.input.includes('image'));
-    this.auxReady = Boolean(this.auxModel);
-    this.compactAt = this.opts.compactAt ?? compactThreshold(this.model?.contextWindow);
-    // Halfway there: clearing keeps most conversations from ever needing a summary.
-    this.clearAt = this.opts.clearAt ?? Math.floor(this.compactAt / 2);
-    this.approvalMode = cfg.approvalMode;
-    const wanted = cfg.thinking as ThinkingLevel;
-    this.thinking = !this.model?.reasoning ? 'off' : (clampThinkingLevel(this.model, THINKING.has(wanted) ? wanted : 'low') as ThinkingLevel);
-  }
-
-  private setModelState() {
-    const name = this.model ? `${this.model.provider}/${this.model.id}` : this.settings?.agentConfig().model ?? this.opts.model ?? (process.env.AGENT_MODEL?.trim() || DEFAULT_MODEL);
-    const auxName = this.auxModel && this.auxReady ? `${this.auxModel.provider}/${this.auxModel.id}` : undefined;
-    const auxFields = { ...(auxName ? { auxModel: auxName } : {}), canCritique: this.canCritique };
-    this.state = this.model
-      ? { ready: false, model: name, vision: this.vision, ...auxFields, issue: [msg('正在检查模型配置')] }
-      : { ready: false, model: name, vision: this.vision, ...auxFields, issue: [msg('找不到模型 {name}：AGENT_MODEL 的格式是 provider/model，比如 {example}'), { name, example: DEFAULT_MODEL }] };
   }
 
   async init() {
-    await mkdir(this.dir, { recursive: true });
-    try {
-      this.watches = JSON.parse(await readFile(this.watchFile, 'utf8')) as Watch[];
-    } catch {
-      /* none */
-    }
+    await this.store.initDir();
+    this.watches = await this.store.readWatches();
     // Batches that finished while the server was down.
     setTimeout(() => this.checkWatches(), 3000).unref();
-    if (!this.model) return;
-    await this.refreshAuth();
+    await this.modelRuntime.refreshAuth();
   }
 
-  /** Apply settings immediately. Existing conversations are reopened from disk with the new model. */
-  /** Only the approval mode changed: it applies from the next tool call, and no run is stopped. */
   /** Approval mode and thinking level changed in the panel: the next turn uses them. */
   refreshRuntime() {
-    const cfg = this.settings?.agentConfig();
-    if (!cfg) return;
-    this.approvalMode = cfg.approvalMode;
-    const wanted = cfg.thinking as ThinkingLevel;
-    this.thinking = !this.model?.reasoning ? 'off' : (clampThinkingLevel(this.model, THINKING.has(wanted) ? wanted : 'low') as ThinkingLevel);
-    for (const s of this.live.values()) s.agent.state.thinkingLevel = this.thinking;
+    this.modelRuntime.refreshRuntime(this.live.values());
   }
 
   /** The model settings changed: running conversations stop, and every conversation reopens with the new model. */
@@ -777,44 +214,14 @@ export class AgentHub {
     }
     this.sessions.clear();
     this.live.clear();
-    this.configureModel();
+    this.modelRuntime.configure();
     const embedder = createEmbedder(this.settings?.agentConfig().embedding);
     this.memory = new MemoryStore(this.dir, embedder);
     this.skills.setEmbedder(embedder);
     this.experience.setEmbedder(embedder);
     this.memoryVersion++;
-    this.setModelState();
-    await this.refreshAuth();
-  }
-
-  private async refreshAuth() {
-    if (!this.model) return;
-    const cfg = this.settings?.agentConfig();
-    const auth = await this.models.checkAuth(this.model.provider).catch(() => undefined);
-    const keylessCustom = this.model.provider === 'custom' && !cfg?.apiKey && !process.env.AGENT_API_KEY?.trim();
-    const env = this.model.provider === 'custom' ? 'AGENT_API_KEY' : `${this.model.provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
-    if (this.auxModel) {
-      const auxAuth = await this.models.checkAuth(this.auxModel.provider).catch(() => undefined);
-      const keylessAux = this.auxModel.provider === 'custom-aux' && !cfg?.aux?.apiKey && !process.env.AGENT_AUX_API_KEY?.trim();
-      if (!auxAuth && !keylessAux) {
-        this.auxReady = false;
-        console.warn(`agent: auxiliary model ${this.auxModel.provider}/${this.auxModel.id} has no API key; falling back to main model`);
-      } else {
-        this.auxReady = true;
-      }
-    } else {
-      this.auxReady = false;
-    }
-    const auxName = this.auxModel && this.auxReady ? `${this.auxModel.provider}/${this.auxModel.id}` : undefined;
-    Object.assign(
-      this.state,
-      auth
-        ? { ready: true, issue: undefined }
-        : keylessCustom
-          ? { ready: true, issue: undefined }
-          : { ready: false, issue: [msg('还没有配置 {provider} 的 API key：在项目根目录的 .env 里加一行 {env}=你的key，然后重启服务'), { provider: this.model.provider, env }] },
-      { auxModel: auxName, canCritique: this.canCritique },
-    );
+    this.modelRuntime.setModelState();
+    await this.modelRuntime.refreshAuth();
   }
 
   private executionOf(s: Session): NonNullable<AgentView['execution']> {
@@ -830,7 +237,7 @@ export class AgentHub {
   async view(projectId: string): Promise<AgentView> {
     const s = await this.session(projectId);
     return {
-      entries: this.entries(s),
+      entries: sessionEntries(s, this.labels),
       running: s.running,
       usage: s.usage,
       todos: s.todos,
@@ -865,7 +272,7 @@ export class AgentHub {
 
   async trace(projectId: string) {
     const s = await this.session(projectId);
-    return { version: 1, projectId, sessionId: s.sessionId, model: this.state.model, truncated: s.traceDropped > 0, dropped: s.traceDropped, events: structuredClone(s.trace) };
+    return { version: 1, projectId, sessionId: s.sessionId, model: this.modelRuntime.modelName, truncated: s.traceDropped > 0, dropped: s.traceDropped, events: structuredClone(s.trace) };
   }
 
   private async traceProject(projectId: string) {
@@ -889,11 +296,14 @@ export class AgentHub {
       const trace = await this.traceStore.feedback(projectId, runId, feedback);
       await this.experience.confirmRun(projectId, runId, trace.outcome.userFeedback!);
       return trace;
+    } catch {
+      throw new RequestError(t('请求格式错误'));
     }
-    catch { throw new RequestError(t('请求格式错误')); }
   }
 
-  async listSkills() { return this.skills.list(); }
+  async listSkills() {
+    return this.skills.list();
+  }
 
   async getSkill(id: string): Promise<AgentSkillDetail | undefined> {
     return this.skills.get(id);
@@ -963,20 +373,12 @@ export class AgentHub {
     return used !== undefined ? { used, limit: this.compactAt } : null;
   }
 
-  /** A user message as the panel shows it, offering to go back to it when the board was saved as it was sent. */
-  private userRow(s: Session, m: UserMessage): AgentEntry {
-    const row = userEntry(m);
-    return row.kind === 'user' && s.checkpoints[m.timestamp] ? { ...row, rewind: true } : row;
-  }
-
   /** Starts a run, or steers the one in progress. Returns once the message is accepted. */
   async send(projectId: string, input: { text?: string; selection?: string[]; view?: { x: number; y: number }; skills?: string[] }) {
-    if (!this.state.ready) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
+    if (!this.status.ready) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
     const text = input.text?.trim();
     if (!text) throw new RequestError(t('请输入内容'));
-    const picked = input.skills !== undefined
-      ? [...new Set(input.skills.map((id) => id.trim()).filter(Boolean))]
-      : undefined;
+    const picked = input.skills !== undefined ? [...new Set(input.skills.map((id) => id.trim()).filter(Boolean))] : undefined;
     if (picked) {
       if (picked.length > 3) throw new RequestError(t('每次最多挂载 {n} 个技能', { n: 3 }));
       if (picked.length && this.opts.profile !== 'baseline') {
@@ -994,7 +396,7 @@ export class AgentHub {
     const { view } = input;
     if (view && Number.isFinite(view.x) && Number.isFinite(view.y)) s.view = { x: view.x, y: view.y };
     this.skipQuestions(s);
-    const content = (await this.boardContext(s, input.selection ?? [])) + text.slice(0, MAX_MESSAGE);
+    const content = (await buildBoardContext(this.deps, s, input.selection ?? [], (id) => this.memoryText(id))) + text.slice(0, MAX_MESSAGE);
     // What "go back to here" returns the board to: as it is while the user sends this.
     const point = await this.deps.projects.createSnapshot(projectId, 'checkpoint', { checkpoint: true }).catch(() => undefined);
     const message: UserMessage = { role: 'user', content, timestamp: Date.now() };
@@ -1004,7 +406,7 @@ export class AgentHub {
       s.activeSkills = picked;
       s.activeSkillsScope = scope;
     }
-    this.emit({ projectId, entry: this.userRow(s, message) });
+    this.emit({ projectId, entry: userRow(s, message) });
     if (s.running) {
       s.agent.steer(message);
       s.interrupt.abort();
@@ -1061,7 +463,7 @@ export class AgentHub {
     if (approval.state !== 'pending') throw new RequestError(t('这个请求已经处理过了'));
     const tool = this.labels.get(result.toolName);
     const ownerRun = s.trace.find((event) => event.type === 'tool_start' && event.callId === id)?.runId;
-    const show = () => this.emit({ projectId, entry: this.resultEntry(id, result.toolName, result, Date.now()) });
+    const show = () => this.emit({ projectId, entry: resultEntry(this.labels, id, result.toolName, result, Date.now()) });
     if (!ok) {
       this.recordTrace(s, { type: 'approval', tool: result.toolName, callId: id, ok: false, result: { decision: 'rejected' } }, ownerRun);
       approval.state = 'rejected';
@@ -1143,7 +545,7 @@ export class AgentHub {
       const question = (m.details as ToolDetails | undefined)?.question;
       if (question?.state !== 'pending') continue;
       question.state = 'skipped';
-      this.emit({ projectId: s.projectId, entry: this.resultEntry(m.toolCallId, m.toolName, m as ToolResultMessage, Date.now()) });
+      this.emit({ projectId: s.projectId, entry: resultEntry(this.labels, m.toolCallId, m.toolName, m as ToolResultMessage, Date.now()) });
     }
   }
 
@@ -1158,7 +560,7 @@ export class AgentHub {
     if (!text) throw new RequestError(t('请输入内容'));
     question.state = 'answered';
     question.answer = text;
-    this.emit({ projectId, entry: this.resultEntry(id, result.toolName, result, Date.now()) });
+    this.emit({ projectId, entry: resultEntry(this.labels, id, result.toolName, result, Date.now()) });
     await this.send(projectId, { text: t('回答「{question}」：{answer}', { question: question.text, answer: text }) });
   }
 
@@ -1213,18 +615,21 @@ export class AgentHub {
   }
 
   private availableToolNames(): string[] {
-    return this.tools.filter((tool) => this.toolAllowed(tool)).map((tool) => tool.name);
+    return this.tools.filter((tool) => this.modelRuntime.toolAllowed(tool)).map((tool) => tool.name);
   }
 
-  /** The instructions with the memory after them: set when a conversation opens and after condensing, so the cache holds. */
   private async promptFor(s: Pick<Session, 'projectId' | 'commercial' | 'lang'>): Promise<string> {
-    const catalog = this.opts.profile !== 'baseline' ? await this.skills.catalog(this.availableToolNames()) : '';
-    return [
-      systemPrompt(this.state.vision, s.commercial, s.lang, this.opts.profile !== 'baseline', this.canCritique),
-      catalog,
-      await this.memoryText(s.projectId),
-      this.opts.evaluationInstructions ?? '',
-    ].filter(Boolean).join('\n\n');
+    return buildSystemPrompt({
+      vision: this.modelRuntime.vision,
+      commercial: s.commercial,
+      lang: s.lang,
+      profile: this.opts.profile,
+      canCritique: this.modelRuntime.canCritique,
+      skills: this.skills,
+      availableTools: this.availableToolNames(),
+      memoryText: await this.memoryText(s.projectId),
+      evaluationInstructions: this.opts.evaluationInstructions,
+    });
   }
 
   /** The series this board is in, when any. */
@@ -1297,65 +702,19 @@ export class AgentHub {
     return saved;
   }
 
-  /**
-   * What the work stands on, written into the summary: the to-do list, the notes and image columns on the
-   * board, and the guides read (their text goes with the condensed messages).
-   */
-  private async stateNote(s: Session, old: AgentMessage[]): Promise<string> {
-    const p = await readBoard(this.deps, s.projectId);
-    const lines: string[] = [];
-    if (s.todos.length) {
-      const mark = { completed: '✓', in_progress: '▶', pending: '·' } as const;
-      lines.push(`- 待办：${s.todos.map((x) => `${mark[x.status]} ${x.content}`).join('；')}`);
-    }
-    if (s.plan) lines.push('- 现在是计划模式');
-    const notes = p.items.filter((i) => i.kind === 'text' || i.kind === 'prompt').slice(-30);
-    if (notes.length) lines.push(`- 画布上的文本节点：${notes.map((i) => `\`${i.id}\`「${i.name || '无标题'}」${(i.text ?? '').length} 字`).join('，')}`);
-    const groups = new Map<string, string[]>();
-    for (const i of p.items) if (i.group) groups.set(i.group, [...(groups.get(i.group) ?? []), i.name ?? '']);
-    if (groups.size) {
-      const named = (names: string[]) => [...new Set(names.filter(Boolean))];
-      lines.push(
-        `- 图片分组：${[...groups].map(([g, names]) => `${g} ${names.length} 张${named(names).length ? `（${named(names).slice(0, 8).join('、')}${named(names).length > 8 ? '…' : ''}）` : ''}`).join('，')}`,
-      );
-    }
-    const guides = new Set<string>();
-    for (const m of old) {
-      if (m.role !== 'assistant') continue;
-      for (const c of m.content) {
-        if (c.type === 'toolCall' && c.name === 'read_guide') {
-          const a = c.arguments as { name?: string; section?: string };
-          if (a.name) guides.add(a.section ? `${a.name} · ${a.section}` : String(a.name));
-        } else if (c.type === 'toolCall' && c.name === 'read_skill') {
-          const a = c.arguments as { id?: string; resource?: string; section?: string };
-          if (a.id) guides.add(a.section ? `${a.id} · ${a.section}` : a.resource ? `${a.id}/${a.resource}` : a.id);
-        }
-      }
-    }
-    const guideTool = this.opts.profile !== 'baseline' ? 'read_skill' : 'read_guide';
-    if (guides.size) lines.push(`- 读过的手册（原文已经不在上下文里了，用到时用 ${guideTool} 重新读那一节）：${[...guides].join('、')}`);
-    return lines.length ? `整理时的状态：\n${lines.join('\n')}` : '';
-  }
-
   /** The user's saved /commands. */
   async commands(): Promise<AgentCommand[]> {
-    try {
-      return checkCommands(JSON.parse(await readFile(this.commandsFile, 'utf8')));
-    } catch {
-      return [];
-    }
+    return this.store.readCommands();
   }
 
   async saveCommands(list: unknown): Promise<AgentCommand[]> {
-    const commands = checkCommands(list);
-    await writeJson(this.commandsFile, () => commands);
-    return commands;
+    return this.store.saveCommands(list);
   }
 
   /** The conversations of this board, newest first. */
   async listSessions(projectId: string): Promise<AgentSessionList> {
     if (!ID.test(projectId)) throw new RequestError(t('画布不存在'));
-    const index = await this.readIndex(projectId);
+    const index = await this.store.readIndex(projectId);
     return {
       current: index.current.id,
       sessions: [...index.items].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => ({ ...s })),
@@ -1369,15 +728,15 @@ export class AgentHub {
     this.dropWatches(projectId);
     await this.stopExecution(s);
     await this.save(s);
-    if (this.hasUserMessage(s)) await copyFile(this.file(projectId), this.archiveFile(projectId, s.sessionId)).catch(() => undefined);
-    const index = await this.readIndex(projectId);
+    if (hasUserMessage(s)) await this.store.archiveCurrent(projectId, s.sessionId);
+    const index = await this.store.readIndex(projectId);
     const now = Date.now();
     const id = `s${nanoid(8)}`;
     index.current = { id, title: t('新对话'), createdAt: now };
-    await this.writeIndex(projectId, index);
-    await rm(this.file(projectId), { force: true });
+    await this.store.writeIndex(projectId, index);
+    await this.store.removeCurrent(projectId);
     s.agent.reset();
-    this.resetSession(s, id, now);
+    resetSessionState(s, id, now);
     this.emit({ projectId, reset: true, sessionId: id });
     return this.listSessions(projectId);
   }
@@ -1388,51 +747,22 @@ export class AgentHub {
     const s = await this.session(projectId);
     if (sessionId === s.sessionId) return this.listSessions(projectId);
     if (s.running) throw new RequestError(t('助手还在工作，先停下再切换对话'));
-    const index = await this.readIndex(projectId);
+    const index = await this.store.readIndex(projectId);
     const meta = index.items.find((item) => item.id === sessionId);
     if (!meta) throw new RequestError(t('对话不存在'));
     this.dropWatches(projectId);
     await this.stopExecution(s);
     await this.save(s);
-    if (this.hasUserMessage(s)) await copyFile(this.file(projectId), this.archiveFile(projectId, s.sessionId)).catch(() => undefined);
-    let saved: {
-      messages?: AgentMessage[];
-      usage?: AgentUsage;
-      archived?: AgentEntry[];
-      todos?: AgentTodo[];
-      taskGraph?: AgentTaskGraph;
-      activeSkills?: string[];
-      activeSkillsScope?: string;
-      generationReservations?: number;
-      trace?: AgentTraceEvent[];
-      traceDropped?: number;
-      plan?: boolean;
-      checkpoints?: Session['checkpoints'];
-    };
-    try {
-      saved = JSON.parse(await readFile(this.archiveFile(projectId, sessionId), 'utf8'));
-    } catch {
-      throw new RequestError(t('这段对话已经不在磁盘上了'));
-    }
+    if (hasUserMessage(s)) await this.store.archiveCurrent(projectId, s.sessionId);
+    const saved = await this.store.readArchive(projectId, sessionId);
     const messages = (saved.messages ?? []).filter((m) => m.role !== 'system');
     s.agent.reset();
     s.agent.state.messages = [...s.agent.state.messages.filter((m) => m.role === 'system'), ...messages];
-    this.resetSession(s, sessionId, meta.createdAt);
-    s.title = meta.title === t('新对话') ? '' : meta.title;
-    s.usage = saved.usage ?? usageOf(messages);
-    s.archived = saved.archived ?? [];
-    s.todos = saved.todos ?? [];
-    s.taskGraph = recoverTaskGraph(saved.taskGraph);
-    s.activeSkills = saved.activeSkills ?? [];
-    s.activeSkillsScope = saved.activeSkillsScope;
-    s.generationReservations = Math.max(0, saved.generationReservations ?? 0);
-    s.trace = saved.trace ?? [];
-    s.traceDropped = saved.traceDropped ?? 0;
-    s.plan = saved.plan === true;
-    s.checkpoints = saved.checkpoints ?? {};
+    resetSessionState(s, sessionId, meta.createdAt);
+    applySavedSession(s, saved, meta.title, messages);
     await this.restoreOwnedTasks(s);
     index.current = { id: sessionId, title: meta.title, createdAt: meta.createdAt };
-    await this.writeIndex(projectId, index);
+    await this.store.writeIndex(projectId, index);
     await this.save(s);
     await this.traceStore.recover(projectId, sessionId);
     this.emit({ projectId, reset: true, sessionId });
@@ -1444,12 +774,12 @@ export class AgentHub {
     if (!SESSION_ID.test(sessionId)) throw new RequestError(t('对话不存在'));
     const title = raw.trim().replace(/\s+/g, ' ').slice(0, TITLE_CHARS + 10);
     if (!title) throw new RequestError(t('名字不能为空'));
-    const index = await this.readIndex(projectId);
+    const index = await this.store.readIndex(projectId);
     const item = index.items.find((old) => old.id === sessionId);
     if (!item && index.current.id !== sessionId) throw new RequestError(t('对话不存在'));
     if (item) item.title = title;
     if (index.current.id === sessionId) index.current.title = title;
-    await this.writeIndex(projectId, index);
+    await this.store.writeIndex(projectId, index);
     const live = await this.sessions.get(projectId)?.catch(() => undefined);
     if (live?.sessionId === sessionId) live.title = title;
     return this.listSessions(projectId);
@@ -1460,7 +790,7 @@ export class AgentHub {
     if (!SESSION_ID.test(sessionId)) throw new RequestError(t('对话不存在'));
     const live = await this.sessions.get(projectId)?.catch(() => undefined);
     if (live?.sessionId === sessionId && live.running) throw new RequestError(t('助手还在工作，先停下再删除对话'));
-    const index = await this.readIndex(projectId);
+    const index = await this.store.readIndex(projectId);
     if (index.current.id === sessionId) {
       if (live?.sessionId === sessionId) {
         await this.clear(projectId);
@@ -1468,16 +798,16 @@ export class AgentHub {
       }
       index.current = { id: `s${nanoid(8)}`, title: t('新对话'), createdAt: Date.now() };
       index.items = index.items.filter((old) => old.id !== sessionId);
-      await this.writeIndex(projectId, index);
-      await rm(this.file(projectId), { force: true });
-      await rm(this.archiveFile(projectId, sessionId), { force: true });
+      await this.store.writeIndex(projectId, index);
+      await this.store.removeCurrent(projectId);
+      await this.store.removeArchive(projectId, sessionId);
       return this.listSessions(projectId);
     }
     const item = index.items.find((old) => old.id === sessionId);
     if (!item) throw new RequestError(t('对话不存在'));
     index.items = index.items.filter((old) => old.id !== sessionId);
-    await this.writeIndex(projectId, index);
-    await rm(this.archiveFile(projectId, sessionId), { force: true });
+    await this.store.writeIndex(projectId, index);
+    await this.store.removeArchive(projectId, sessionId);
     return this.listSessions(projectId);
   }
 
@@ -1488,49 +818,16 @@ export class AgentHub {
     // After the run's own save, which would otherwise write the old conversation back.
     await s.done;
     s.agent.reset();
-    const index = await this.readIndex(projectId);
-    await rm(this.file(projectId), { force: true });
-    await rm(this.archiveFile(projectId, s.sessionId), { force: true });
+    const index = await this.store.readIndex(projectId);
+    await this.store.removeCurrent(projectId);
+    await this.store.removeArchive(projectId, s.sessionId);
     const now = Date.now();
     const id = `s${nanoid(8)}`;
     index.current = { id, title: t('新对话'), createdAt: now };
     index.items = index.items.filter((item) => item.id !== s.sessionId);
-    await this.writeIndex(projectId, index);
-    this.resetSession(s, id, now);
+    await this.store.writeIndex(projectId, index);
+    resetSessionState(s, id, now);
     this.emit({ projectId, reset: true, sessionId: id });
-  }
-
-  /** Session fields that belong to the conversation, not to the agent instance. */
-  private resetSession(s: Session, id: string, createdAt: number) {
-    s.sessionId = id;
-    s.createdAt = createdAt;
-    s.title = '';
-    s.archived = [];
-    s.usage = { tokens: 0, cost: 0 };
-    s.todos = [];
-    s.taskGraph = emptyTaskGraph();
-    s.activeSkills = [];
-    s.activeSkillsScope = undefined;
-    s.trace = [];
-    s.traceDropped = 0;
-    s.generationClaims = new Set();
-    s.controller = undefined;
-    s.approvalControllers = new Set();
-    s.toolFailures = new Map();
-    s.generationReservations = 0;
-    s.runId = undefined;
-    s.plan = false;
-    s.planOff = false;
-    s.checkpoints = {};
-    s.contextStale = false;
-    s.harnessMemoryCache = undefined;
-    s.lastTaskGraphJson = undefined;
-    s.autoRuns = 0;
-    s.calls = [];
-  }
-
-  private hasUserMessage(s: Session) {
-    return s.agent.state.messages.some((m) => m.role === 'user');
   }
 
   /** A board branched from another starts with the same memory. */
@@ -1547,82 +844,8 @@ export class AgentHub {
     this.sessions.delete(projectId);
     this.live.delete(projectId);
     this.dropWatches(projectId);
-    const files = await readdir(this.dir).catch(() => [] as string[]);
-    await Promise.all(files.filter((name) => name.startsWith(`${projectId}.`)).map((name) => rm(join(this.dir, name), { force: true })));
+    await this.store.removeProjectFiles(projectId);
     await this.memory.forget(projectId);
-  }
-
-  private file(projectId: string) {
-    return join(this.dir, `${projectId}.json`);
-  }
-
-  private indexFile(projectId: string) {
-    return join(this.dir, `${projectId}.sessions.json`);
-  }
-
-  /** A conversation kept for the history list; the open one lives in `file()`. */
-  private archiveFile(projectId: string, sessionId: string) {
-    return join(this.dir, `${projectId}.${sessionId}.json`);
-  }
-
-  /**
-   * The board's conversations. Older builds kept one conversation in `<projectId>.json`; that becomes the
-   * first session the first time this is read, so nothing is lost on upgrade.
-   */
-  private async readIndex(projectId: string): Promise<SessionIndex> {
-    try {
-      const raw = JSON.parse(await readFile(this.indexFile(projectId), 'utf8')) as Partial<SessionIndex>;
-      if (
-        raw.version === 1 &&
-        raw.current &&
-        typeof raw.current.id === 'string' &&
-        SESSION_ID.test(raw.current.id) &&
-        Array.isArray(raw.items)
-      ) {
-        const items = raw.items
-          .filter((item) => item && typeof item.id === 'string' && SESSION_ID.test(item.id))
-          .map((item) => ({
-            id: item.id,
-            title: typeof item.title === 'string' && item.title ? item.title : t('新对话'),
-            createdAt: Number(item.createdAt) || Date.now(),
-            updatedAt: Number(item.updatedAt) || Number(item.createdAt) || Date.now(),
-          }));
-        return {
-          version: 1,
-          current: {
-            id: raw.current.id,
-            title: typeof raw.current.title === 'string' && raw.current.title ? raw.current.title : t('新对话'),
-            createdAt: Number(raw.current.createdAt) || Date.now(),
-          },
-          items,
-        };
-      }
-    } catch {
-      /* first time: build it below */
-    }
-    const now = Date.now();
-    let messages: AgentMessage[] = [];
-    let createdAt = now;
-    try {
-      const legacy = JSON.parse(await readFile(this.file(projectId), 'utf8')) as { messages?: AgentMessage[] };
-      messages = Array.isArray(legacy.messages) ? legacy.messages : [];
-    } catch {
-      /* no conversation yet */
-    }
-    const title = sessionTitle(messages);
-    const id = messages.length ? 'main' : `s${nanoid(8)}`;
-    const index: SessionIndex = {
-      version: 1,
-      current: { id, title, createdAt },
-      items: messages.length ? [{ id, title, createdAt, updatedAt: createdAt }] : [],
-    };
-    await this.writeIndex(projectId, index);
-    return index;
-  }
-
-  private async writeIndex(projectId: string, index: SessionIndex) {
-    await mkdir(this.dir, { recursive: true });
-    await writeJson(this.indexFile(projectId), () => index);
   }
 
   private session(projectId: string): Promise<Session> {
@@ -1638,94 +861,67 @@ export class AgentHub {
   private async open(projectId: string): Promise<Session> {
     if (!ID.test(projectId) || !(await this.deps.projects.get(projectId))) throw new RequestError(t('画布不存在'));
     if (!this.model) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
-    const index = await this.readIndex(projectId);
+    const index = await this.store.readIndex(projectId);
     const sessionId = index.current.id;
     const createdAt = index.current.createdAt;
-    const title = index.current.title === t('新对话') ? '' : index.current.title;
-    let saved: {
-      version?: number;
-      messages?: AgentMessage[];
-      usage?: AgentUsage;
-      archived?: AgentEntry[];
-      todos?: AgentTodo[];
-      taskGraph?: AgentTaskGraph;
-      activeSkills?: string[];
-      activeSkillsScope?: string;
-      generationReservations?: number;
-      trace?: AgentTraceEvent[];
-      traceDropped?: number;
-      plan?: boolean;
-      checkpoints?: Session['checkpoints'];
-    } = {};
-    try {
-      saved = JSON.parse(await readFile(this.file(projectId), 'utf8'));
-    } catch {
-      /* new conversation */
-    }
+    const saved = await this.store.readCurrent(projectId);
     const messages = saved.messages ?? [];
-    const commercial = Boolean(this.deps.commercialOnly?.());
     const s = {
       projectId,
       sessionId,
       createdAt,
-      title,
+      title: '',
       running: false,
       interrupt: new AbortController(),
       autoRuns: 0,
       calls: [],
-      commercial,
+      commercial: Boolean(this.deps.commercialOnly?.()),
       lang: serverLang(),
-      usage: !saved.usage ? usageOf(messages) : (saved.version ?? 0) < 3 ? recount(saved.usage, messages) : saved.usage,
-      archived: saved.archived ?? [],
-      todos: saved.todos ?? [],
-      taskGraph: recoverTaskGraph(saved.taskGraph),
-      activeSkills: saved.activeSkills ?? [],
-      activeSkillsScope: saved.activeSkillsScope,
-      trace: saved.trace ?? [],
-      traceDropped: saved.traceDropped ?? 0,
+      archived: [],
+      usage: { tokens: 0, cost: 0 },
+      todos: [],
+      taskGraph: emptyTaskGraph(),
+      activeSkills: [],
+      trace: [],
+      traceDropped: 0,
       generationClaims: new Set<string>(),
       approvalControllers: new Set<RunController>(),
       toolFailures: new Map<string, ToolFailure>(),
-      generationReservations: Math.max(0, saved.generationReservations ?? 0),
-      plan: saved.plan === true,
-      checkpoints: saved.checkpoints ?? {},
+      generationReservations: 0,
+      plan: false,
+      checkpoints: {},
     } as unknown as Session;
+    applySavedSession(s, saved, index.current.title, messages);
+    if (saved.usage && (saved.version ?? 0) < 3) s.usage = recount(saved.usage, messages);
     await this.restoreOwnedTasks(s);
     s.agent = new Agent({
       initialState: {
         systemPrompt: await this.promptFor(s),
         model: this.model,
         thinkingLevel: this.thinking,
-        tools: this.tools.filter((def) => this.toolAllowed(def)).map((def) => this.agentTool(def, s)),
+        tools: this.tools.filter((def) => this.modelRuntime.toolAllowed(def)).map((def) => this.agentTool(def, s)),
         messages,
       },
       streamFn: (model, context, options) => {
         this.checkRunBudget(s);
         s.controller?.reserve('modelCalls');
-        return this.models.streamSimple(model, context, { ...options, signal: AbortSignal.any([...(options?.signal ? [options.signal] : []), ...(s.controller ? [s.controller.signal] : [])]), ...(this.runLimits.maxOutputTokens ? { maxTokens: Math.min(options?.maxTokens ?? Infinity, this.runLimits.maxOutputTokens) } : {}) });
+        return this.modelRuntime.models.streamSimple(model, context, {
+          ...options,
+          signal: AbortSignal.any([...(options?.signal ? [options.signal] : []), ...(s.controller ? [s.controller.signal] : [])]),
+          ...(this.runLimits.maxOutputTokens ? { maxTokens: Math.min(options?.maxTokens ?? Infinity, this.runLimits.maxOutputTokens) } : {}),
+        });
       },
       transformContext: async (messages) => {
-        const filtered = await latestImagesOnly(messages.map((message) => {
-          const failure = message.role === 'toolResult' ? (message.details as ToolDetails | undefined)?.failure : undefined;
-          return message.role === 'toolResult' && failure ? { ...message, content: [...message.content, { type: 'text' as const, text: JSON.stringify({ toolError: failure }) }] } : message;
-        }));
+        const filtered = await latestImagesOnly(
+          messages.map((message) => {
+            const failure = message.role === 'toolResult' ? (message.details as ToolDetails | undefined)?.failure : undefined;
+            return message.role === 'toolResult' && failure
+              ? { ...message, content: [...message.content, { type: 'text' as const, text: JSON.stringify({ toolError: failure }) }] }
+              : message;
+          }),
+        );
         const context = await this.harnessContext(s, filtered);
-        if (!context) return filtered;
-        // Ephemeral per-inference state appended to the tail so earlier prompt prefixes stay KV-cacheable.
-        const target = filtered.length - 1;
-        const tail = filtered[target];
-        const index = tail && (tail.role === 'toolResult' || tail.role === 'user') ? target : filtered.findLastIndex((m) => m.role === 'user');
-        if (index < 0) return filtered;
-        const suffix: TextContent = { type: 'text', text: `\n<harness_context>\n${context}\n</harness_context>` };
-        return filtered.map((m, i) => {
-          if (i !== index) return m;
-          if (m.role === 'toolResult') return { ...m, content: [...m.content, suffix] };
-          if (m.role === 'user') {
-            const parts = typeof m.content === 'string' ? [{ type: 'text' as const, text: m.content }] : m.content;
-            return { ...m, content: [...parts, suffix] };
-          }
-          return m;
-        });
+        return appendHarnessContext(filtered, context);
       },
       prepareNextTurnWithContext: async (turn) => {
         const before = s.agent.state.messages;
@@ -1760,7 +956,9 @@ export class AgentHub {
       projectId: s.projectId,
       view: s.view,
       interrupt: s.interrupt.signal,
-      ...(this.opts.profile !== 'baseline' ? { workflowRanks: async (pool: Parameters<typeof rankWorkflows>[0]) => rankWorkflows(pool, this.deps.tasks.list(), await this.experience.list()) } : {}),
+      ...(this.opts.profile !== 'baseline'
+        ? { workflowRanks: async (pool: Parameters<typeof rankWorkflows>[0]) => rankWorkflows(pool, this.deps.tasks.list(), await this.experience.list()) }
+        : {}),
       harness: {
         enhancement: this.opts.enhancement ?? 'targeted',
         sessionId: s.sessionId,
@@ -1778,7 +976,16 @@ export class AgentHub {
           this.emitTaskGraph(s, board.items);
           if (action.action === 'complete' || action.action === 'fail') {
             const task = next.tasks.find((task) => task.id === action.id)!;
-            await this.experience.candidate(s.projectId, s.sessionId, task, board.items, s.runId, this.state.model, s.trace.filter((event) => event.runId === s.runId && event.type === 'tool_end' && event.ok).map((event) => event.tool ?? ''), this.deps.tasks.list(board.items.filter((item) => task.outputs.includes(item.id) && item.taskId).map((item) => item.taskId!)).map((task) => task.workflowVersion).filter(Boolean).sort().join('/') || undefined);
+            await this.experience.candidate(
+              s.projectId,
+              s.sessionId,
+              task,
+              board.items,
+              s.runId,
+              this.modelRuntime.modelName,
+              s.trace.filter((event) => event.runId === s.runId && event.type === 'tool_end' && event.ok).map((event) => event.tool ?? ''),
+              this.deps.tasks.list(board.items.filter((item) => task.outputs.includes(item.id) && item.taskId).map((item) => item.taskId!)).map((task) => task.workflowVersion).filter(Boolean).sort().join('/') || undefined,
+            );
           }
           return structuredClone(next);
         },
@@ -1829,7 +1036,7 @@ export class AgentHub {
     const tracked = items.filter((i) => i.taskId).map((i) => ({ id: i.id, ...(i.name ? { name: i.name } : {}), taskId: i.taskId! }));
     if (!tracked.length) return;
     this.watches.push({ projectId: s.projectId, sessionId: s.sessionId, runId: s.runId, what, items: tracked });
-    void this.saveWatches();
+    void this.store.saveWatches(this.watches);
   }
 
   private unwatch(s: Session, ids: string[]) {
@@ -1837,7 +1044,7 @@ export class AgentHub {
     this.watches = this.watches
       .map((w) => (w.projectId === s.projectId ? { ...w, items: w.items.filter((i) => !known.has(i.id)) } : w))
       .filter((w) => w.items.length);
-    void this.saveWatches();
+    void this.store.saveWatches(this.watches);
   }
 
   /** Forgets a board's pending notices; whether there were any. */
@@ -1845,13 +1052,8 @@ export class AgentHub {
     const before = this.watches.length;
     this.watches = this.watches.filter((w) => w.projectId !== projectId);
     if (this.watches.length === before) return false;
-    void this.saveWatches();
+    void this.store.saveWatches(this.watches);
     return true;
-  }
-
-  /** Never rejects: callers fire and forget, and an unhandled rejection would stop the server. */
-  private saveWatches() {
-    return writeJson(this.watchFile, () => this.watches).catch((err) => console.error('agent: could not save the watches', err));
   }
 
   private onTask(t: Task) {
@@ -1877,7 +1079,7 @@ export class AgentHub {
       const tasks = this.deps.tasks.list(w.items.map((i) => i.taskId));
       if (tasks.some((x) => ACTIVE.has(x.status))) continue;
       this.watches = this.watches.filter((x) => x !== w);
-      void this.saveWatches();
+      void this.store.saveWatches(this.watches);
       this.session(w.projectId).then(
         (s) => this.finished(s, w, tasks),
         (err) => console.error('agent: could not resume a board', err),
@@ -1909,7 +1111,7 @@ export class AgentHub {
 
   /** Starts (or queues) a run on something the user did not type. */
   private wake(s: Session, text: string, sourceRunId?: string) {
-    if (!this.state.ready) return;
+    if (!this.status.ready) return;
     if (++s.autoRuns > MAX_AUTO_RUNS) {
       this.event(s, t('自动继续的次数到上限了，先停在这里；说一句「继续」让助手接着做'));
       return;
@@ -1932,10 +1134,12 @@ export class AgentHub {
   }
 
   private agentTool(def: CanvasTool, s: Session): AgentTool<TSchema, ToolDetails> {
-    const parameters = GENERATES.has(def.name) ? {
-      ...def.parameters,
-      properties: { ...(def.parameters.properties as Record<string, unknown>), task_id: { type: 'string', description: '任务图中已 start 的执行任务 id；同一尝试只提交一次生成，输出由运行时自动关联' } },
-    } : def.parameters;
+    const parameters = GENERATES.has(def.name)
+      ? {
+          ...def.parameters,
+          properties: { ...(def.parameters.properties as Record<string, unknown>), task_id: { type: 'string', description: '任务图中已 start 的执行任务 id；同一尝试只提交一次生成，输出由运行时自动关联' } },
+        }
+      : def.parameters;
     return {
       name: def.name,
       label: def.label,
@@ -1971,9 +1175,9 @@ export class AgentHub {
         }
         s.calls.push(call);
         // The prompts the user reads (and may edit) before anything is generated from them.
-        const review = this.approvalMode !== 'risky' && def.prompts ? def.prompts(args as Record<string, unknown>).filter((p) => p.text.trim()) : [];
+        const review = this.modelRuntime.approvalMode !== 'risky' && def.prompts ? def.prompts(args as Record<string, unknown>).filter((p) => p.text.trim()) : [];
         // Tools with their own card (video batches, deleting) already ask, with more to say than this one.
-        if (!isReadOnlyCall && !def.approve && (this.approvalMode === 'always' || review.length)) {
+        if (!isReadOnlyCall && !def.approve && (this.modelRuntime.approvalMode === 'always' || review.length)) {
           const summary = def.describe(args as Record<string, unknown>);
           return {
             content: [
@@ -2049,38 +1253,8 @@ export class AgentHub {
       if (details?.approval?.state !== 'pending') continue;
       details.approval.state = 'replaced';
       details.summary = t('已被新的确认卡取代');
-      this.emit({ projectId: s.projectId, entry: this.resultEntry(m.toolCallId, m.toolName, m as ToolResultMessage, Date.now()) });
+      this.emit({ projectId: s.projectId, entry: resultEntry(this.labels, m.toolCallId, m.toolName, m as ToolResultMessage, Date.now()) });
     }
-  }
-
-  /** Board summary and the selected items, as the model sees them. */
-  private async boardContext(s: Session, selection: string[]): Promise<string> {
-    const p = await readBoard(this.deps, s.projectId);
-    const selected = selection.map((id) => p.items.find((i) => i.id === id)).filter((i) => i !== undefined);
-    const lines = [`画布「${p.name}」，共 ${p.items.length} 个节点。`];
-    if (selected.length) {
-      lines.push(`用户选中了 ${selected.length} 个节点：`, ...selected.slice(0, MAX_DESCRIBED).map((i) => `- ${describeItem(this.deps, i, 300)}`));
-      const rest = selected.slice(MAX_DESCRIBED);
-      if (rest.length) lines.push(`- 另有 ${rest.length} 个：${rest.map((i) => `\`${i.id}\``).join(' ')}（详情用 read_board 查看）`);
-    } else {
-      lines.push('用户没有选中节点。');
-    }
-    lines.push(speedNote(this.deps.tasks.list()));
-    if (s.plan) lines.push('现在是计划模式：只读画布、看图、读手册，不出图、不改画布（可用 update_task_graph 的 plan 先起草任务图）。想清楚后用 present_plan 把完整方案交给用户确认；要用户拍板的先用 ask_user 问。');
-    else if (s.planOff) {
-      lines.push('用户关掉了计划模式，可以动手了。');
-      s.planOff = false;
-    }
-    if (s.memoryNotice) {
-      s.memoryNotice = false;
-      lines.push('记忆有更新（用户在记忆页改过，或助手刚写入），以这一份为准：', await this.memoryText(s.projectId));
-    }
-    const open = s.todos.filter((x) => x.status !== 'completed');
-    if (open.length) {
-      const mark = { completed: 'x', in_progress: '>', pending: ' ' } as const;
-      lines.push(`你的待办（${s.todos.length - open.length}/${s.todos.length} 完成）：`, ...s.todos.map((x) => `- [${mark[x.status]}] ${x.content}`));
-    }
-    return `<canvas_context selection="${selected.map((i) => i.id).join(',')}">\n${lines.join('\n')}\n</canvas_context>\n\n`;
   }
 
   private async syncGraph(s: Session, emitIfChanged = false) {
@@ -2098,95 +1272,66 @@ export class AgentHub {
     return board;
   }
 
-  private async harnessContext(s: Session, messages: AgentMessage[] = []): Promise<string> {
-    if (this.opts.profile === 'baseline') return '';
-    const available = this.availableToolNames();
-    let board = s.taskGraph.tasks.length ? await this.syncGraph(s) : undefined;
-    const active = s.taskGraph.tasks.find((t) => ['running', 'reviewing', 'ready'].includes(t.status));
-    const matched = await this.skills.match(`${s.intent ?? ''} ${active?.objective ?? ''}`, available);
-    const rawActive = !s.activeSkillsScope || s.activeSkillsScope === active?.id ? s.activeSkills : [];
-    const allowedIds = new Set((await this.skills.list()).filter((skill) => skill.tools.every((tool) => available.includes(tool))).map((skill) => skill.id));
-    const scopedActive = rawActive.filter((id) => allowedIds.has(id));
-    if (rawActive.length !== scopedActive.length) s.activeSkills = s.activeSkills.filter((id) => allowedIds.has(id));
-    if (!s.taskGraph.tasks.length && !scopedActive.length && !matched.length && (this.opts.enhancement === 'legacy' || !s.selection?.length)) return '';
-    board ??= await this.syncGraph(s);
-    const composed = await this.skills.compose([...scopedActive, ...matched.map((skill) => skill.id)], available);
-    const [skills, experiences] = await Promise.all([
-      Promise.resolve(composed.map((skill) => ({ id: `${skill.id}@${skill.version}`, text: skill.instructions }))),
-      active ? this.experience.search(active.objective, 3, { model: this.state.model }) : Promise.resolve([]),
-    ]);
-    if (this.opts.enhancement === 'legacy') return buildTaskContext(s.taskGraph, board.items, skills, experiences, (item) => describeItem(this.deps, item, 220));
-    const context = buildFocusedContext({ graph: s.taskGraph, items: board.items, skills, experiences, selection: s.selection, intent: s.intent }, (item) => describeItem(this.deps, item, 220));
-    if (this.opts.contextMode === 'focused') {
-      this.recordTrace(s, { type: 'context', result: { mode: 'focused', characters: context.characters, omittedSections: context.omittedSections } });
-      return context.text;
-    }
-    const groups = new Map<string, typeof context.blocks>();
-    for (const block of context.blocks) {
-      const id = block.source.startsWith('专业技能') ? 'skills' : block.source.startsWith('相关历史经验') ? 'experience' : block.source.startsWith('相关素材') ? 'assets' : 'tasks';
-      groups.set(id, [...(groups.get(id) ?? []), block]);
-    }
-    const memoryQuery = (active?.objective ?? s.intent ?? '').trim();
-    let hits: MemoryHit[] = [];
-    if (memoryQuery) {
-      const seriesId = await this.seriesOf(s.projectId);
-      const cacheKey = `${this.memoryVersion}:${seriesId ?? ''}:${s.runId ?? ''}:${memoryQuery}`;
-      if (s.harnessMemoryCache?.key === cacheKey) hits = s.harnessMemoryCache.hits;
-      else {
-        hits = await this.memory.search(s.projectId, { text: memoryQuery }, seriesId);
-        s.harnessMemoryCache = { key: cacheKey, hits };
-      }
-    }
-    if (hits.length) groups.set('memory', hits.slice(0, 5).map((hit) => contextBlock(`memory:${hit.id}`, JSON.stringify(hit), false, 0.5)));
-    // System already contains pinned memory. History stays in Pi's messages; reserve it once.
-    const textMessages = messages.map((message) => JSON.stringify(message, (key, value) => key === 'data' ? undefined : value)).join('\n');
-    const images = messages.reduce((count, message) => count + (Array.isArray(message.content) ? message.content.filter((part) => part.type === 'image').length : 0), 0);
-    const hasRequired = [...groups.values()].some((blocks) => blocks.some((block) => block.required));
-    let built: Awaited<ReturnType<ContextBuilder['build']>>;
-    try {
-      built = await new ContextBuilder([...groups].map(([id, blocks]) => ({ id, priority: id === 'tasks' ? 100 : id === 'assets' ? 90 : 50, retrieve: async () => blocks }))).build({
-        query: s.intent ?? '', contextWindow: this.model?.contextWindow ?? 128000, maxTokens: 18000,
-        reserves: { system: estimateContextTokens(s.agent.state.systemPrompt), tools: estimateContextTokens(JSON.stringify(s.agent.state.tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })))), history: estimateContextTokens(textMessages), images: images * 4096, output: this.runLimits.maxOutputTokens ?? Math.min(this.model?.maxTokens ?? 8192, 8192) },
-      });
-    } catch (err) {
-      if (err instanceof ToolExecutionError && err.code === 'BUDGET_EXCEEDED' && !hasRequired) {
-        console.warn('agent: omitted optional harness context due to tight context budget');
-        return '';
-      }
-      throw err;
-    }
-    this.recordTrace(s, { type: 'context', result: { characters: built.text.length, estimatedTokens: built.tokens, budget: built.budget, reserved: built.reserved, estimator: built.estimator, sources: built.blocks.map((block) => ({ source: block.source, version: block.version ?? '', required: block.required })), omittedSections: built.omitted, focusTaskId: context.focusTaskId ?? null, skills: composed.map((skill) => `${skill.id}@${skill.version}`) } });
-    return built.text;
+  private harnessContext(s: Session, messages: AgentMessage[] = []): Promise<string> {
+    return buildHarnessContext({
+      deps: this.deps,
+      s,
+      messages,
+      profile: this.opts.profile,
+      enhancement: this.opts.enhancement,
+      contextMode: this.opts.contextMode,
+      skills: this.skills,
+      experience: this.experience,
+      memory: this.memory,
+      memoryVersion: this.memoryVersion,
+      model: this.model,
+      modelName: this.modelRuntime.modelName,
+      runLimits: this.runLimits,
+      availableTools: this.availableToolNames(),
+      seriesOf: (projectId) => this.seriesOf(projectId),
+      syncGraph: (session, emitIfChanged) => this.syncGraph(session, emitIfChanged),
+      recordTrace: (session, event) => this.recordTrace(session, event),
+    });
   }
 
   /** Separate request with images and criteria only: no creator dialogue or executable tools. */
   private async critique(s: Session, request: CritiqueRequest, signal?: AbortSignal): Promise<VisualCritique> {
-    const critic = this.criticModel;
+    const critic = this.modelRuntime.criticModel;
     if (!critic) throw new Error('独立视觉审查需要支持图片输入的模型');
     const criticName = `${critic.provider}/${critic.id}`;
     this.checkRunBudget(s);
     s.controller?.reserve('modelCalls');
     const structured = this.opts.enhancement !== 'legacy';
     if (structured && !request.criteria?.length) throw new Error('独立审查需要逐条验收标准');
-    const reply = await this.models.completeSimple(critic, {
-      systemPrompt: structured ? STRUCTURED_CRITIC_PROMPT : CRITIC_PROMPT,
-      messages: [{ role: 'user', timestamp: Date.now(), content: [
-        { type: 'text', text: JSON.stringify({ objective: request.objective, ...(structured ? { criteria: request.criteria, coverage: request.coverage } : { thresholds: request.thresholds }), labels: request.labels }) },
-        ...request.images.map((image): ImageContent => ({ type: 'image', ...image })),
-      ] }],
-    }, { signal: AbortSignal.any([...(signal ? [signal] : []), ...(s.controller ? [s.controller.signal] : []), ...(structured ? [AbortSignal.timeout(60000)] : [])]), maxTokens: structured ? 4000 : 3000 });
+    const reply = await this.modelRuntime.models.completeSimple(
+      critic,
+      {
+        systemPrompt: structured ? STRUCTURED_CRITIC_PROMPT : CRITIC_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            timestamp: Date.now(),
+            content: [
+              { type: 'text', text: JSON.stringify({ objective: request.objective, ...(structured ? { criteria: request.criteria, coverage: request.coverage } : { thresholds: request.thresholds }), labels: request.labels }) },
+              ...request.images.map((image): ImageContent => ({ type: 'image', ...image })),
+            ],
+          },
+        ],
+      },
+      { signal: AbortSignal.any([...(signal ? [signal] : []), ...(s.controller ? [s.controller.signal] : []), ...(structured ? [AbortSignal.timeout(60000)] : [])]), maxTokens: structured ? 4000 : 3000 },
+    );
     this.addUsage(s, reply);
     this.recordTrace(s, { type: 'model', tool: 'visual_critic', model: criticName, ...this.traceUsage(reply), ok: !['error', 'aborted', 'length'].includes(reply.stopReason), ...(['error', 'aborted', 'length'].includes(reply.stopReason) ? { error: traceError(reply.errorMessage ?? `Critic ${reply.stopReason}`) } : {}) });
     this.emit({ projectId: s.projectId, usage: s.usage });
     if (['error', 'aborted', 'length'].includes(reply.stopReason)) throw new Error('独立审查未完成，本次没有记录通过结论');
-    const text = reply.content.map((c) => c.type === 'text' ? c.text : '').join('');
+    const text = reply.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
     return structured ? parseStructuredCritique(text, { ...request, criteria: request.criteria!, model: criticName }) : parseCritique(text, { ...request, model: criticName });
   }
 
   private recordTrace(s: Session, event: Omit<AgentTraceEvent, 'id' | 'runId' | 'at'>, runId = s.runId ?? 'recovery') {
     const at = Date.now();
     const start = event.type === 'tool_end' ? s.trace.findLast((e) => e.type === 'tool_start' && e.callId === event.callId) : undefined;
-    const entry = { model: this.state.model, ...event, ...(start ? { durationMs: at - start.at } : {}), id: nanoid(12), runId, at };
+    const entry = { model: this.modelRuntime.modelName, ...event, ...(start ? { durationMs: at - start.at } : {}), id: nanoid(12), runId, at };
     // Keep the existing flat export metadata-only; richer evidence lives in the explicit per-run API.
     const { arguments: _arguments, result: _result, response: _response, ...legacy } = entry;
     s.trace.push(legacy);
@@ -2226,7 +1371,7 @@ export class AgentHub {
       if (updated) this.deps.changed(updated);
     }
     this.resultWriter.track(s.projectId, recovery.tracked);
-    const index = await this.readIndex(s.projectId);
+    const index = await this.store.readIndex(s.projectId);
     if (index.current.id !== s.sessionId) return;
     const eligible = recovery.tracked.filter((item) => s.taskGraph.tasks.some((task) => task.status === 'reviewing' && !task.invalidated && task.outputs.includes(item.id)));
     for (const item of eligible) {
@@ -2235,20 +1380,26 @@ export class AgentHub {
       const source = await this.traceStore.get(s.projectId, job.agentOwner.runId).catch(() => undefined);
       if (source?.execution === 'aborted') continue;
       this.watches.push({ projectId: s.projectId, sessionId: s.sessionId, runId: job.agentOwner.runId, what: t('恢复的生成任务'), items: [{ id: item.id, taskId: job.id }] });
-      await this.saveWatches();
+      await this.store.saveWatches(this.watches);
     }
   }
 
   private withSubmissionScope<T>(s: Session, task: AgentTask | undefined, callId: string, controller: RunController, runId: string | undefined, perform: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    return this.submissions.within({ controller, callId, signal,
-      owner: { projectId: s.projectId, sessionId: s.sessionId, runId: runId ?? controller.id, ...(task ? { graphTaskId: task.id, attempt: task.attempts } : {}) },
-      reserveSessionGeneration: async () => {
-        if (s.generationReservations >= this.sessionGenerationLimit) throw new ToolExecutionError('BUDGET_EXCEEDED', '本次会话的生成提交预算已用完；请报告已有结果并由用户调整方案');
-        s.generationReservations++;
-        await this.save(s);
-        this.emit({ projectId: s.projectId, execution: this.executionOf(s) });
+    return this.submissions.within(
+      {
+        controller,
+        callId,
+        signal,
+        owner: { projectId: s.projectId, sessionId: s.sessionId, runId: runId ?? controller.id, ...(task ? { graphTaskId: task.id, attempt: task.attempts } : {}) },
+        reserveSessionGeneration: async () => {
+          if (s.generationReservations >= this.sessionGenerationLimit) throw new ToolExecutionError('BUDGET_EXCEEDED', '本次会话的生成提交预算已用完；请报告已有结果并由用户调整方案');
+          s.generationReservations++;
+          await this.save(s);
+          this.emit({ projectId: s.projectId, execution: this.executionOf(s) });
+        },
       },
-    }, perform);
+      perform,
+    );
   }
 
   /** A user approval may overlap a model tool call; reserve the task before any async submission. */
@@ -2262,7 +1413,9 @@ export class AgentHub {
         if (task) await this.bindTaskOutputs(s, task.id, out);
       }
       return out;
-    } finally { if (task) s.generationClaims.delete(task.id); }
+    } finally {
+      if (task) s.generationClaims.delete(task.id);
+    }
   }
 
   private async bindTaskOutputs(s: Session, id: string, out: ToolOutput) {
@@ -2273,20 +1426,37 @@ export class AgentHub {
   private traceGeneration(s: Session, task: Task) {
     if (s.trace.some((e) => e.type === 'generation_end' && e.taskId === task.id)) return;
     const queued = s.trace.find((e) => e.taskIds?.includes(task.id));
-    this.recordTrace(s, { type: 'generation_end', taskId: task.id, ok: task.status === 'done',
-      ...(task.error ? { error: traceError(task.error) } : {}),
-      gpuMs: task.startedAt && task.finishedAt ? Math.max(0, task.finishedAt - task.startedAt) : 0 }, queued?.runId);
+    this.recordTrace(
+      s,
+      {
+        type: 'generation_end',
+        taskId: task.id,
+        ok: task.status === 'done',
+        ...(task.error ? { error: traceError(task.error) } : {}),
+        gpuMs: task.startedAt && task.finishedAt ? Math.max(0, task.finishedAt - task.startedAt) : 0,
+      },
+      queued?.runId,
+    );
   }
 
   private traceUsage(message: AssistantMessage) {
-    return { tokens: paidTokens(message.usage), cost: message.usage?.cost?.total ?? 0,
-      inputTokens: message.usage?.input ?? 0, outputTokens: message.usage?.output ?? 0,
-      cacheReadTokens: message.usage?.cacheRead ?? 0, cacheWriteTokens: message.usage?.cacheWrite ?? 0 };
+    return {
+      tokens: paidTokens(message.usage),
+      cost: message.usage?.cost?.total ?? 0,
+      inputTokens: message.usage?.input ?? 0,
+      outputTokens: message.usage?.output ?? 0,
+      cacheReadTokens: message.usage?.cacheRead ?? 0,
+      cacheWriteTokens: message.usage?.cacheWrite ?? 0,
+    };
   }
 
   private checkRunBudget(s: Session) {
-    try { s.controller?.check(); }
-    catch (error) { s.agent.abort(); throw error; }
+    try {
+      s.controller?.check();
+    } catch (error) {
+      s.agent.abort();
+      throw error;
+    }
   }
 
   private async run(s: Session, first: AgentMessage[]) {
@@ -2303,11 +1473,19 @@ export class AgentHub {
     const origin = automatic && parentRunId ? await this.traceStore.get(s.projectId, parentRunId).catch(() => undefined) : undefined;
     const intent = automatic ? origin?.userIntent ?? textOf((s.agent.state.messages.findLast((m) => m.role === 'user' && !EVENT.test(textOf(m.content))) as UserMessage | undefined)?.content ?? '') : firstText;
     const profile = this.opts.profile ?? 'enhanced';
-    await this.traceRecorder.start({ runId: s.runId, projectId: s.projectId, sessionId: s.sessionId,
-      ...(automatic && parentRunId ? { parentRunId } : {}), source: automatic ? 'event' : 'user',
-      userIntent: intent.replace(CONTEXT, ''), model: this.state.model, profile, enhancement: this.opts.enhancement ?? 'targeted',
+    await this.traceRecorder.start({
+      runId: s.runId,
+      projectId: s.projectId,
+      sessionId: s.sessionId,
+      ...(automatic && parentRunId ? { parentRunId } : {}),
+      source: automatic ? 'event' : 'user',
+      userIntent: intent.replace(CONTEXT, ''),
+      model: this.modelRuntime.modelName,
+      profile,
+      enhancement: this.opts.enhancement ?? 'targeted',
       promptVersion: `agent-v4-${profile}-${this.opts.enhancement ?? 'targeted'}-${createHash('sha256').update(s.agent.state.systemPrompt).digest('hex').slice(0, 12)}`,
-      generationEnvironment: this.opts.generationEnvironment ?? 'comfyui', startedAt: s.runStartedAt,
+      generationEnvironment: this.opts.generationEnvironment ?? 'comfyui',
+      startedAt: s.runStartedAt,
     }).catch((error) => console.error('agent: could not create run trace', error));
     this.recordTrace(s, { type: 'run_start' });
     controller.signal.addEventListener('abort', () => s.agent.abort(), { once: true });
@@ -2327,16 +1505,23 @@ export class AgentHub {
     } finally {
       const aborted = s.agent.state.messages.findLast((m) => m.role === 'assistant') as AssistantMessage | undefined;
       const interruption = controller.signal.aborted ? toolFailure(controller.signal.reason) : undefined;
-      this.recordTrace(s, { type: 'run_end', ok: ok && aborted?.stopReason !== 'aborted' && aborted?.stopReason !== 'error', durationMs: Date.now() - s.runStartedAt!,
+      this.recordTrace(s, {
+        type: 'run_end',
+        ok: ok && aborted?.stopReason !== 'aborted' && aborted?.stopReason !== 'error',
+        durationMs: Date.now() - s.runStartedAt!,
         result: { consumption: { ...controller.usage } },
-        ...(interruption ? { error: { ...traceError(interruption.message), ...interruption } } : aborted?.stopReason === 'aborted' ? { error: traceError('cancelled') } : aborted?.errorMessage ? { error: traceError(aborted.errorMessage) } : {}) });
+        ...(interruption ? { error: { ...traceError(interruption.message), ...interruption } } : aborted?.stopReason === 'aborted' ? { error: traceError('cancelled') } : aborted?.errorMessage ? { error: traceError(aborted.errorMessage) } : {}),
+      });
       await this.traceStore.flush().catch((error) => console.error('agent: could not flush run trace', error));
       await this.save(s).catch((err) => console.error('agent: could not save the conversation', err));
       controller.finish(ok && aborted?.stopReason !== 'aborted' && aborted?.stopReason !== 'error');
       // Keep "running" true until both records are durable. A message arriving during this final save
       // was accepted into pi's queues; start it before reporting the session idle.
       const queued = drainQueued(s.agent);
-      if (queued.length) { s.done = this.run(s, queued); return; }
+      if (queued.length) {
+        s.done = this.run(s, queued);
+        return;
+      }
       let taskGraph: AgentTaskGraph | undefined;
       if (s.taskGraph.tasks.length) {
         const sessionId = s.sessionId;
@@ -2360,17 +1545,6 @@ export class AgentHub {
     }
   }
 
-  private estimateSessionSize(s: Session): number {
-    const messages = s.agent.state.messages;
-    const textMessages = messages
-      .filter((m) => m.role !== 'system')
-      .map((message) => JSON.stringify(message, (key, value) => (key === 'data' ? undefined : value)))
-      .join('\n');
-    const images = messages.reduce((count, message) => count + (Array.isArray(message.content) ? message.content.filter((part) => part.type === 'image').length : 0), 0);
-    const tools = JSON.stringify(s.agent.state.tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })));
-    return estimateContextTokens(s.agent.state.systemPrompt) + estimateContextTokens(tools) + estimateContextTokens(textMessages) + images * 4096;
-  }
-
   /**
    * Long conversations cost more on every request. Measured by the last request's context: past `clearAt`,
    * old tool results and long tool arguments go first (no model call, and they can be read again); past
@@ -2383,12 +1557,12 @@ export class AgentHub {
     const hitError = lastAssistant?.stopReason === 'error';
     if (s.contextStale && !hitError) return;
     const prior = !s.contextStale ? lastUsageSize(s.agent.state.messages) : undefined;
-    const size = hitError ? Math.max(prior ?? 0, this.estimateSessionSize(s)) : prior;
+    const size = hitError ? Math.max(prior ?? 0, estimateSessionSize(s)) : prior;
     if (size === undefined) return;
     if (size >= this.compactAt) {
       const compacted = await this.compact(s, KEEP_TURNS);
       if (compacted !== 'done') await this.clearOld(s, protectIds);
-    } else if (size >= this.clearAt) {
+    } else if (size >= this.modelRuntime.clearAt) {
       await this.clearOld(s, protectIds);
     }
   }
@@ -2412,7 +1586,7 @@ export class AgentHub {
   private async compact(s: Session, keep: number, focus?: string): Promise<'done' | 'short' | 'failed'> {
     const messages = s.agent.state.messages;
     const turns = messages.flatMap((m, i) => (m.role === 'user' ? [i] : []));
-    const model = this.summaryModel;
+    const model = this.modelRuntime.summaryModel;
     if (!model || turns.length <= keep) return 'short';
     const modelName = `${model.provider}/${model.id}`;
     const cut = turns[turns.length - keep];
@@ -2424,16 +1598,20 @@ export class AgentHub {
     const transcript = transcriptText(old, Math.min(120_000, Math.floor((model.contextWindow || Infinity) * 0.6)));
     const memory = await this.memoryText(s.projectId);
     s.controller?.reserve('modelCalls');
-    const reply = await this.models.completeSimple(model, {
-      systemPrompt: SUMMARY_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: [focus ? `用户希望这次整理特别保留：${focus}` : '', `现有记忆：\n${memory}`, `要整理的对话：\n${transcript}`].filter(Boolean).join('\n\n'),
-          timestamp: Date.now(),
-        },
-      ],
-    }, { signal: s.controller?.signal });
+    const reply = await this.modelRuntime.models.completeSimple(
+      model,
+      {
+        systemPrompt: SUMMARY_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: [focus ? `用户希望这次整理特别保留：${focus}` : '', `现有记忆：\n${memory}`, `要整理的对话：\n${transcript}`].filter(Boolean).join('\n\n'),
+            timestamp: Date.now(),
+          },
+        ],
+      },
+      { signal: s.controller?.signal },
+    );
     s.controller?.signal.throwIfAborted();
     const text = reply.content
       .map((c) => (c.type === 'text' ? c.text : ''))
@@ -2455,10 +1633,10 @@ export class AgentHub {
       this.event(s, t('整理时记下了 {n} 处记忆：{list}', { n: done.length, list: done.join(t('；')) }));
     }
     if (refused.length) this.event(s, t('整理时有 {n} 处记忆没有写入：{list}', { n: refused.length, list: refused.join(t('；')) }));
-    const state = await this.stateNote(s, old);
+    const state = await buildStateNote(this.deps, s, old, this.opts.profile);
     const condensed: UserMessage = { role: 'user', content: summaryMessage(state ? `${summary}\n\n${state}` : summary, userWords(old)), timestamp: Date.now() };
     // Condensed messages cannot be gone back to: their messages are no longer there.
-    s.archived = [...s.archived, ...this.entriesOf(old, s).map((e) => (e.kind === 'user' ? { ...e, rewind: undefined } : e))];
+    s.archived = [...s.archived, ...entriesOf(old, s, this.labels).map((e) => (e.kind === 'user' ? { ...e, rewind: undefined } : e))];
     for (const m of old) if (m.role === 'user') delete s.checkpoints[m.timestamp];
     // The cache starts over from here anyway: the leading system message (the instructions, with the tools)
     // gets the memory as it is now.
@@ -2478,7 +1656,7 @@ export class AgentHub {
    */
   async condense(projectId: string, focus?: string) {
     const s = await this.session(projectId);
-    if (!this.state.ready) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
+    if (!this.status.ready) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
     if (s.running) throw new RequestError(t('助手正在工作，等它停下来再整理'));
     s.running = true;
     const controller = new RunController(`condense-${nanoid(8)}`, this.runLimits);
@@ -2507,100 +1685,8 @@ export class AgentHub {
     s.usage = { tokens: s.usage.tokens + paidTokens(m.usage), cost: s.usage.cost + (m.usage?.cost?.total ?? 0) };
   }
 
-  /** In line behind any save still running (a run's last save can overlap the next run's first). */
   private save(s: Session) {
-    const messages = s.agent.state.messages.filter((m) => m.role !== 'system').map(withoutImages);
-    return writeJson(this.file(s.projectId), () => ({
-      // 3: usage.tokens leaves out cache reads.
-      version: 3,
-      messages,
-      usage: s.usage,
-      generationReservations: s.generationReservations,
-      archived: s.archived,
-      todos: s.todos,
-      taskGraph: s.taskGraph,
-      activeSkills: s.activeSkills,
-      activeSkillsScope: s.activeSkillsScope,
-      trace: s.trace,
-      traceDropped: s.traceDropped,
-      plan: s.plan,
-      checkpoints: s.checkpoints,
-    })).then(async () => {
-      const index = await this.readIndex(s.projectId);
-      const title = s.title || sessionTitle(messages);
-      index.current = { id: s.sessionId, title, createdAt: s.createdAt };
-      // An empty conversation is not a history entry yet; it becomes one with the first user message.
-      if (messages.some((m) => m.role === 'user')) {
-        const item = { id: s.sessionId, title, createdAt: s.createdAt, updatedAt: Date.now() };
-        index.items = [item, ...index.items.filter((old) => old.id !== s.sessionId)];
-      }
-      await this.writeIndex(s.projectId, index);
-    });
-  }
-
-  /** A finished tool call as the panel shows it (also used while it still runs: `result` undefined). */
-  private resultEntry(
-    id: string,
-    tool: string,
-    result: { isError: boolean; content: (TextContent | ImageContent)[]; details?: unknown } | undefined,
-    at: number,
-    running = false,
-    args?: unknown,
-  ): AgentEntry {
-    const def = this.labels.get(tool);
-    const details = (result?.details ?? {}) as ToolDetails;
-    const approval = details.approval;
-    const base = { kind: 'tool' as const, id, tool, label: def ? t(def.label) : tool, at, ...(details.items?.length ? { items: details.items } : {}) };
-    if (!result) return { ...base, status: running ? 'running' : 'error', summary: running ? (def?.describe(args as Record<string, unknown>) ?? '') : t('没有完成') };
-    if (result.isError) return { ...base, status: 'error', summary: clip(textOf(result.content), 300) };
-    const question = details.question;
-    if (question) {
-      // While open, the card shows the question: the row does not repeat it.
-      const summary = question.state === 'answered' ? t('已回答：{answer}', { answer: question.answer ?? '' }) : question.state === 'skipped' ? t('没有回答') : '';
-      return { ...base, status: question.state === 'pending' ? 'waiting' : 'done', summary, question };
-    }
-    if (approval?.state === 'pending') {
-      const { title, detail, frames, since, confirm, reject, body, prompts } = approval;
-      return {
-        ...base,
-        status: 'waiting',
-        summary: details.summary ?? '',
-        approval: {
-          title,
-          detail,
-          ...(frames ? { frames, since } : {}),
-          ...(confirm ? { confirm } : {}),
-          ...(reject ? { reject } : {}),
-          ...(body ? { body } : {}),
-          ...(prompts ? { prompts } : {}),
-        },
-      };
-    }
-    return { ...base, status: approval?.state === 'rejected' ? 'error' : 'done', summary: details.summary ?? '' };
-  }
-
-  /** The panel's view of the conversation: condensed rows first, then the transcript. */
-  private entries(s: Session): AgentEntry[] {
-    const { messages, streamingMessage } = s.agent.state;
-    return [...s.archived, ...this.entriesOf(streamingMessage ? [...messages, streamingMessage] : messages, s)];
-  }
-
-  private entriesOf(all: AgentMessage[], s: Session): AgentEntry[] {
-    const { streamingMessage, pendingToolCalls } = s.agent.state;
-    const results = new Map<string, ToolResultMessage>();
-    for (const m of all) if (m.role === 'toolResult') results.set(m.toolCallId, m as ToolResultMessage);
-    const out: AgentEntry[] = [];
-    for (const m of all) {
-      if (m.role === 'user') out.push(this.userRow(s, m));
-      if (m.role !== 'assistant') continue;
-      const text = assistantEntry(m);
-      if (text) out.push(text);
-      for (const c of m.content) {
-        // The to-do list has its own place in the panel.
-        if (c.type === 'toolCall' && !QUIET.has(c.name)) out.push(this.resultEntry(c.id, c.name, results.get(c.id), m.timestamp, m === streamingMessage || pendingToolCalls.has(c.id), c.arguments));
-      }
-    }
-    return out;
+    return this.store.save(s);
   }
 
   private pushText(s: Session, entry: AgentEntry | undefined, now = false) {
@@ -2624,7 +1710,7 @@ export class AgentHub {
     const emit = (entry: AgentEntry) => this.emit({ projectId: s.projectId, entry });
     switch (e.type) {
       case 'message_start':
-        if (e.message.role === 'user') emit(this.userRow(s, e.message));
+        if (e.message.role === 'user') emit(userRow(s, e.message));
         break;
       case 'message_update':
         if (e.message.role === 'assistant') this.pushText(s, assistantEntry(e.message));
@@ -2656,13 +1742,23 @@ export class AgentHub {
         const failure = e.isError ? s.toolFailures.get(e.toolCallId) ?? toolFailure(textOf(e.result.content)) : undefined;
         s.toolFailures.delete(e.toolCallId);
         if (failure) e.result.details = { ...(e.result.details as ToolDetails | undefined), failure };
-        this.recordTrace(s, { type: 'tool_end', tool: e.toolName, callId: e.toolCallId, ok: !e.isError,
-          result: traceValue({ summary: (e.result?.details as ToolDetails | undefined)?.summary, text: e.result?.content?.filter((c: TextContent | ImageContent) => c.type === 'text').map((c: TextContent) => c.text).join('\n'), images: e.result?.content?.filter((c: TextContent | ImageContent) => c.type === 'image').length, approval: (e.result?.details as ToolDetails | undefined)?.approval?.state }),
+        this.recordTrace(s, {
+          type: 'tool_end',
+          tool: e.toolName,
+          callId: e.toolCallId,
+          ok: !e.isError,
+          result: traceValue({
+            summary: (e.result?.details as ToolDetails | undefined)?.summary,
+            text: e.result?.content?.filter((c: TextContent | ImageContent) => c.type === 'text').map((c: TextContent) => c.text).join('\n'),
+            images: e.result?.content?.filter((c: TextContent | ImageContent) => c.type === 'image').length,
+            approval: (e.result?.details as ToolDetails | undefined)?.approval?.state,
+          }),
           ...(failure ? { error: { ...traceError(failure.message), ...failure } } : {}),
-          items: (e.result?.details as ToolDetails | undefined)?.items });
+          items: (e.result?.details as ToolDetails | undefined)?.items,
+        });
         void this.save(s).catch((err) => console.error('agent: could not save tool trace', err));
         if (QUIET.has(e.toolName)) break;
-        emit(this.resultEntry(e.toolCallId, e.toolName, { isError: e.isError, content: e.result?.content ?? [], details: e.result?.details }, Date.now()));
+        emit(resultEntry(this.labels, e.toolCallId, e.toolName, { isError: e.isError, content: e.result?.content ?? [], details: e.result?.details }, Date.now()));
         break;
       }
     }

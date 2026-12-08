@@ -1,18 +1,5 @@
-import { msg } from '../../shared/i18n.ts';
-import type { Guide } from './guides.ts';
-
-/**
- * The drama_craft guide: how to write the story itself well. Condensed and adapted from Toonflow's
- * knowledge base (github.com/HBAI-Ltd/Toonflow-app, packages/skills: v118workflow/references/knowledge
- * narrativeGenres, scriptCraft, visualStyles; workflow/references/methods screenAdaptation, storyDevelopment,
- * colorAndLight; workflow/SKILL.md A0 and A11.3 for keeping to the source), MIT License,
- * Copyright (c) 2026 HBAI-Ltd; see THIRD_PARTY_NOTICES.md. Rewritten for how Kynflow makes a film: every
- * shot generated on its own (Qwen-Image keyframes, MiniMax H3 clips), no music in the shots.
- * Its continuity rules (state chains, cuts between separately generated shots, the stability precheck) went
- * into short_drama's shots, keyframes and video sections instead.
- */
-
-const OVERVIEW = `# 编剧与类型手册
+<!-- section: overview -->
+# 编剧与类型手册
 
 讲故事本身怎么写好。short_drama 手册讲怎么一步步做成片，这本讲每一步里的故事、人物和画风。按需读一节，不用读全文：
 - genres：十二种题材（甜宠、悬疑、热血动作、喜剧、科幻末世、都市职场、古风仙侠、历史、家庭、青春、恐怖、心理博弈）各自的节拍、表演、拍法和声音。写故事前按题材读。
@@ -20,9 +7,10 @@ const OVERVIEW = `# 编剧与类型手册
 - adaptation：把用户给的小说、梗概或现成剧本改成能拍的剧本，以及怎样不偏离原作。
 - styles：十一种画风各自的媒介、光色、画风句和要避开的东西。定画风时读。
 
-内容改编自 Toonflow（HBAI-Ltd，MIT 许可证）的知识库，按 Kynflow 的做法删改过。里面的秒数和比例都是参考，不是规则：用户的故事、结局和要求优先，按片长取舍，取舍的理由写进剧本前面的大纲。`;
+内容改编自 Toonflow（HBAI-Ltd，MIT 许可证）的知识库，按 Kynflow 的做法删改过。里面的秒数和比例都是参考，不是规则：用户的故事、结局和要求优先，按片长取舍，取舍的理由写进剧本前面的大纲。
 
-const GENRES = `## 十二种题材
+<!-- section: genres -->
+## 十二种题材
 
 每种题材是一套方法，不是限制：可以混合。先定主题材，再说明从辅题材借了哪一点。写进剧本前面的故事大纲：主题材和辅题材、观众看完的感受、每段的节拍、关系和信息怎么变、代表性的动作、声音的打算。秒数是剪完以后的参考长度。
 
@@ -110,9 +98,10 @@ const GENRES = `## 十二种题材
 - 信息：每段写一张三方表：A 知道和假装不知道的、B 的、观众的。选上帝视角（看着陷阱）或跟着一方（一起被骗）。反转前用几个互不相关的细节预埋。
 - 台词：每句标出表面的话、真实的目的和配合的动作：问是进攻，回避是防守，反问是反击，沉默是施压。写清沉默是谁制造的、谁在承受。
 - 空间：对称的双人中景是平衡，第三个人进来成三角，被逼到角落是不利；起身、走到窗边、背过身，权力就转移了。正反打的每次切换就是一个回合。
-- 别这样：靠最后突然冒出的证据证明某人早就全知道；用快切打断观众读表情。`;
+- 别这样：靠最后突然冒出的证据证明某人早就全知道；用快切打断观众读表情。
 
-const SCRIPT = `## 编剧方法
+<!-- section: script -->
+## 编剧方法
 
 ### 先分清事件和情节
 事件是发生了什么；情节还要说清为什么发生、怎样改变了冲突、给人物留下了什么回不去的变化。每段检查三种密度：
@@ -163,9 +152,10 @@ const SCRIPT = `## 编剧方法
 回读剧本本身（不是凭你的摘要），有问题按轻重告诉用户，通过的不用逐条列：
 - 严重：违背用户定下的意图、因果断裂、没有依据地改了设定、反转推翻了已经展示过的事实。说清位置和可选的改法，等用户决定。
 - 中等：人物的变化铺垫不够、信息放得不清楚、节奏失衡、时长不合要求。直接给出局部的改法。
-- 轻微：重复、口吻不一致、格式问题。合在一起顺手改掉。`;
+- 轻微：重复、口吻不一致、格式问题。合在一起顺手改掉。
 
-const ADAPTATION = `## 改编：把用户的小说、梗概或剧本改成能拍的
+<!-- section: adaptation -->
+## 改编：把用户的小说、梗概或剧本改成能拍的
 
 ### 先守住原作
 - 用户给的故事是事实的来源。动笔前按顺序列一张事件表（E01、E02……）：谁、对谁、做了什么、原话说了什么、结果怎样。这张表放在剧本的大纲里，不用单独给用户看。
@@ -186,9 +176,10 @@ const ADAPTATION = `## 改编：把用户的小说、梗概或剧本改成能拍
 ### 估时长
 - 分别估：自然地说完台词、做完动作、看清画面里的信息、反应的停顿。边说边做的部分可以重叠，必须看完再反应的依次相加。
 - 剧情需要的时间、每段生成的时长（5 或 8 秒）、剪完的长度是三回事。估出来超过了用户要的时长，按这个顺序压：没用的进出场和等待 → 重复的说明和相同的冲突 → 能合并的场 → 支线 → 重要事件和结局（压到这一项要先问用户）。
-- 定稿的剧本默认保留全部剧情和完整的台词；要压缩时提出具体方案，用户同意了再改。`;
+- 定稿的剧本默认保留全部剧情和完整的台词；要压缩时提出具体方案，用户同意了再改。
 
-const STYLES = `## 画风
+<!-- section: styles -->
+## 画风
 
 先定画风，再出设定图。挑一种，把它的画风句用在所有设定图和关键帧里，全片不换；视频提示词里的画风句用对应的英文。混合风格要说清以哪种为主、借了另一种的哪一点，并告诉用户。
 
@@ -213,17 +204,4 @@ const STYLES = `## 画风
 
 真人画风的场景光可以这样配：白天的办公室，大面积窗光经窗帘柔化；温情的家里，台灯、吊灯的暖光为主；雨夜，冷的天光加暖色街灯在湿路面上的倒影；悬疑的深夜，一侧硬光或一盏小灯，暗部留一点细节；黄昏转夜，夕照退去，蓝紫的天空和刚亮的暖灯并存。
 
-出完设定图用 view_images 看一眼风格成没成：提示词写了，不等于画出来了。`;
-
-export const DRAMA_CRAFT: Guide = {
-  id: 'drama_craft',
-  title: msg('编剧与类型手册'),
-  when: '写故事和剧本时按题材读 genres；写剧本、设计反转和台词时读 script；改编用户给的小说、梗概或剧本时读 adaptation；定画风时读 styles。按需读一节，不用读全文',
-  sections: [
-    { id: 'overview', title: msg('总览'), text: OVERVIEW },
-    { id: 'genres', title: msg('题材'), text: GENRES },
-    { id: 'script', title: msg('编剧'), text: SCRIPT },
-    { id: 'adaptation', title: msg('改编'), text: ADAPTATION },
-    { id: 'styles', title: msg('画风'), text: STYLES },
-  ],
-};
+出完设定图用 view_images 看一眼风格成没成：提示词写了，不等于画出来了。
