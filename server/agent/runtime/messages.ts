@@ -419,3 +419,14 @@ export function sessionEntries(s: Session, labels: Map<string, CanvasTool>): Age
   const { messages, streamingMessage } = s.agent.state;
   return [...s.archived, ...entriesOf(streamingMessage ? [...messages, streamingMessage] : messages, s, labels)];
 }
+
+export function traceUsage(message: AssistantMessage) {
+  return {
+    tokens: paidTokens(message.usage),
+    cost: message.usage?.cost?.total ?? 0,
+    inputTokens: message.usage?.input ?? 0,
+    outputTokens: message.usage?.output ?? 0,
+    cacheReadTokens: message.usage?.cacheRead ?? 0,
+    cacheWriteTokens: message.usage?.cacheWrite ?? 0,
+  };
+}
