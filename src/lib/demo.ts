@@ -4,6 +4,8 @@
 import type {
   AgentMemories,
   AgentSessionList,
+  AgentSkillDetail,
+  AgentSkillInfo,
   AgentStatus,
   AgentTaskGraph,
   AgentView,
@@ -313,6 +315,18 @@ export const demoApi = {
     return { ok: true };
   },
   async rewindAgent(): Promise<never> {
+    throw offline();
+  },
+  async agentSkills(): Promise<AgentSkillInfo[]> {
+    return [];
+  },
+  async agentSkill(): Promise<AgentSkillDetail> {
+    throw offline();
+  },
+  async saveAgentSkill(): Promise<AgentSkillDetail> {
+    throw offline();
+  },
+  async deleteAgentSkill(): Promise<{ ok: true }> {
     throw offline();
   },
   async agentCommands() {

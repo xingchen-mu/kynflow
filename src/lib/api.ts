@@ -1,6 +1,9 @@
 import type {
   AgentCommand,
   AgentExperience,
+  AgentSkillDetail,
+  AgentSkillInfo,
+  AgentSkillInput,
   AgentTaskGraph,
   AgentMemories,
   AgentMemory,
@@ -202,7 +205,7 @@ const realApi = {
   /** Deletes a conversation; deleting the open one starts a new empty conversation. */
   deleteAgentSession: (projectId: string, sessionId: string) =>
     request<AgentSessionList>(`/api/agent/${projectId}/sessions/${sessionId}`, { method: 'DELETE' }),
-  sendAgent: (projectId: string, body: { text: string; selection: string[]; view: { x: number; y: number } }) =>
+  sendAgent: (projectId: string, body: { text: string; selection: string[]; view: { x: number; y: number }; skills?: string[] }) =>
     request<{ ok: true }>(`/api/agent/${projectId}`, json('POST', body)),
   abortAgent: (projectId: string) => request<{ ok: true }>(`/api/agent/${projectId}/abort`, { method: 'POST' }),
   clearAgent: (projectId: string) => request<{ ok: true }>(`/api/agent/${projectId}`, { method: 'DELETE' }),
@@ -213,6 +216,12 @@ const realApi = {
   setAgentPlan: (projectId: string, on: boolean) => request<{ ok: true }>(`/api/agent/${projectId}/plan`, json('POST', { on })),
   /** Board and conversation back to just before a user message; returns its text to edit and send again. */
   rewindAgent: (projectId: string, id: string) => request<{ text: string }>(`/api/agent/${projectId}/rewind`, json('POST', { id })),
+  agentSkills: () => request<AgentSkillInfo[]>('/api/agent/skills'),
+  agentSkill: (id: string) => request<AgentSkillDetail>(`/api/agent/skills/${encodeURIComponent(id)}`),
+  saveAgentSkill: (id: string, input: AgentSkillInput) =>
+    request<AgentSkillDetail>(`/api/agent/skills/${encodeURIComponent(id)}`, json('PUT', input)),
+  deleteAgentSkill: (id: string) =>
+    request<{ ok: true }>(`/api/agent/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   agentCommands: () => request<AgentCommand[]>('/api/agent/commands'),
   agentMemory: (projectId: string) => request<AgentMemories>(`/api/agent/${projectId}/memory`),
   saveAgentMemory: (projectId: string, scope: MemoryScope, memory: AgentMemory) =>

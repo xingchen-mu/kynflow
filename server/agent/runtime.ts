@@ -35,7 +35,7 @@ import { type CanvasTool, type Json, type ToolContext, type ToolOutput, canvasTo
 import { writeJson } from './write.ts';
 import { type MemoryHit, type MemoryOp, MemoryStore, describeMemory, memoryBlock, memoryPromotions } from './memory.ts';
 import { createEmbedder } from './embeddings.ts';
-import type { AgentExperience, AgentTask, AgentTaskGraph, AgentTraceEvent, VisualCritique, VisualDimension, AgentHarnessProfile, VisualCriterion } from '../../shared/types.ts';
+import type { AgentExperience, AgentSkillDetail, AgentTask, AgentTaskGraph, AgentTraceEvent, VisualCritique, VisualDimension, AgentHarnessProfile, VisualCriterion } from '../../shared/types.ts';
 import { emptyTaskGraph, visualCriterionPass, changeTaskGraph, recoverTaskGraph, reconcileTaskGraph } from './task-graph.ts';
 import { SkillEngine, defaultSkillsRoot } from './skills.ts';
 import { ExperienceStore } from './experience.ts';
@@ -895,6 +895,25 @@ export class AgentHub {
 
   async listSkills() { return this.skills.list(); }
 
+  async getSkill(id: string): Promise<AgentSkillDetail | undefined> {
+    return this.skills.get(id);
+  }
+
+  async saveSkill(id: string, input: unknown): Promise<AgentSkillDetail> {
+    return this.skills.save(id, input, new Set(this.tools.map((tool) => tool.name)));
+  }
+
+  async deleteSkill(id: string): Promise<boolean> {
+    const removed = await this.skills.remove(id);
+    if (!removed) return false;
+    for (const s of this.live.values()) {
+      if (!s.activeSkills.includes(id)) continue;
+      s.activeSkills = s.activeSkills.filter((activeId) => activeId !== id);
+      await this.save(s).catch(() => {});
+    }
+    return true;
+  }
+
   async experiences(projectId: string): Promise<AgentExperience[]> {
     if (!ID.test(projectId) || !(await this.deps.projects.get(projectId))) throw new RequestError(t('画布不存在'));
     return (await this.experience.list()).filter((e) => e.projectId === projectId);
@@ -951,10 +970,23 @@ export class AgentHub {
   }
 
   /** Starts a run, or steers the one in progress. Returns once the message is accepted. */
-  async send(projectId: string, input: { text?: string; selection?: string[]; view?: { x: number; y: number } }) {
+  async send(projectId: string, input: { text?: string; selection?: string[]; view?: { x: number; y: number }; skills?: string[] }) {
     if (!this.state.ready) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
     const text = input.text?.trim();
     if (!text) throw new RequestError(t('请输入内容'));
+    const picked = input.skills !== undefined
+      ? [...new Set(input.skills.map((id) => id.trim()).filter(Boolean))]
+      : undefined;
+    if (picked) {
+      if (picked.length > 3) throw new RequestError(t('每次最多挂载 {n} 个技能', { n: 3 }));
+      if (picked.length && this.opts.profile !== 'baseline') {
+        try {
+          await this.skills.compose(picked, this.availableToolNames());
+        } catch (err) {
+          throw new RequestError((err as Error).message);
+        }
+      }
+    }
     const s = await this.session(projectId);
     s.autoRuns = 0;
     s.selection = input.selection ?? [];
@@ -967,6 +999,11 @@ export class AgentHub {
     const point = await this.deps.projects.createSnapshot(projectId, 'checkpoint', { checkpoint: true }).catch(() => undefined);
     const message: UserMessage = { role: 'user', content, timestamp: Date.now() };
     if (point) s.checkpoints[message.timestamp] = { snapshot: point.id, todos: s.todos, taskGraph: structuredClone(s.taskGraph), activeSkills: [...s.activeSkills], activeSkillsScope: s.activeSkillsScope };
+    if (picked?.length && this.opts.profile !== 'baseline') {
+      const scope = s.taskGraph.tasks.find((task) => ['running', 'reviewing', 'ready'].includes(task.status))?.id;
+      s.activeSkills = picked;
+      s.activeSkillsScope = scope;
+    }
     this.emit({ projectId, entry: this.userRow(s, message) });
     if (s.running) {
       s.agent.steer(message);
