@@ -15,6 +15,7 @@ const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } = await
 const { AssetStore, publicAsset } = await import('../server/assets/store.ts');
 const { ProjectStore } = await import('../server/projects/store.ts');
 const { AgentHub, clearOldToolUse, compactError, compactThreshold, drainQueued, lastUsageSize } = await import('../server/agent/runtime.ts');
+const { SettingsStore } = await import('../server/settings.ts');
 const { Agent } = await import('@earendil-works/pi-agent-core');
 type Task = import('../shared/types.ts').Task;
 type TaskRequest = import('../shared/types.ts').TaskRequest;
@@ -1507,4 +1508,169 @@ test('drainQueued drains all steering and follow-up messages without dropping or
   agent.followUp(msg('only-follow'));
   assert.deepEqual(drainQueued(agent).map((m) => m.role === 'user' && m.content), ['only-follow']);
   assert.deepEqual(drainQueued(agent), []);
+});
+
+test('SettingsStore isolates embedding API keys across origins while preserving explicit and same-origin keys', async () => {
+  const store = new SettingsStore();
+  await store.init();
+  await store.saveAgentConfig({
+    baseUrl: 'https://chat.example.com/v1',
+    apiKey: 'chat-secret',
+    embeddingModel: 'text-embedding-3-small',
+    embeddingBaseUrl: 'https://embed.example.com/v1',
+  });
+  assert.equal(store.agentConfig().embedding?.apiKey, undefined, 'cross-origin embedding endpoint must not receive chat apiKey');
+  await store.saveAgentConfig({ embeddingBaseUrl: 'https://chat.example.com/v1/sub' });
+  assert.equal(store.agentConfig().embedding?.apiKey, 'chat-secret', 'same-origin embedding inherits chat apiKey');
+  await store.saveAgentConfig({ embeddingBaseUrl: 'https://embed.example.com/v1', embeddingApiKey: 'embed-secret' });
+  assert.equal(store.agentConfig().embedding?.apiKey, 'embed-secret');
+  assert.equal(store.value.agentEmbeddingApiKeyConfigured, true);
+  assert.equal('agentEmbeddingApiKey' in store.value, false);
+  const reloaded = new SettingsStore();
+  await reloaded.init();
+  assert.equal(reloaded.agentConfig().embedding?.apiKey, 'embed-secret');
+  await store.saveAgentConfig({ clearEmbeddingApiKey: true, embeddingBaseUrl: '' });
+  assert.equal(store.value.agentEmbeddingApiKeyConfigured, false);
+  assert.equal(store.agentConfig().embedding?.apiKey, 'chat-secret', 'unset embeddingBaseUrl falls back to chat baseUrl and apiKey');
+});
+
+test('plan mode permits drafting task graphs with update_task_graph(plan) while blocking start and writes', async () => {
+  const board = await projects.create('plan-task-graph');
+  let woken = '';
+  const draftPlan = {
+    objective: '两步短剧流程',
+    tasks: [{ id: 'script', objective: '写剧本', dependencies: [], acceptanceCriteria: [{ id: 'body', description: '剧本完整' }] }],
+  };
+  const { hub } = await hubWith(fakeTasks(), [
+    fauxAssistantMessage([
+      fauxToolCall('update_task_graph', { action: 'plan', revision: 0, plan: draftPlan }),
+      fauxToolCall('update_task_graph', { action: 'start', revision: 1, id: 'script' }),
+      fauxToolCall('write_note', { title: '偷跑笔记', content: '不应写入' }),
+    ]),
+    fauxAssistantMessage(fauxToolCall('present_plan', { plan: '## 方案\n1. 先定剧本\n2. 再出图' })),
+    say('方案在等你确认'),
+    (context) => {
+      woken = JSON.stringify(context.messages.at(-1));
+      return say('开始按任务图执行');
+    },
+  ]);
+  await hub.setPlan(board.id, true);
+  await hub.send(board.id, { text: '先制定计划' });
+  const view = await settled(hub, board.id);
+  const tools = view.entries.filter((e) => e.kind === 'tool');
+  assert.deepEqual(
+    tools.map((e) => e.kind === 'tool' && [e.tool, e.status]),
+    [
+      ['update_task_graph', 'done'],
+      ['update_task_graph', 'error'],
+      ['write_note', 'error'],
+      ['present_plan', 'waiting'],
+    ],
+  );
+  assert.equal((await hub.taskGraph(board.id)).tasks.length, 1);
+  assert.equal((await hub.taskGraph(board.id)).tasks[0].status, 'ready');
+  await hub.approve(board.id, tools[3].id, true);
+  await settled(hub, board.id);
+  assert.match(woken, /update_task_graph/);
+});
+
+test('default risky mode batch_generate_videos approval cards still expose editable prompts and submit edits', async () => {
+  const board = await projects.create('risky-video-prompts');
+  const frame = {
+    id: 'frame0000r1',
+    kind: 'image' as const,
+    x: 0,
+    y: 0,
+    w: 512,
+    h: 288,
+    createdAt: 1,
+    asset: { id: 'aframe0000r1', url: '/files/aframe0000r1.png', kind: 'image' as const, mime: 'image/png', width: 1280, height: 720 },
+  };
+  await projects.patchItems(board.id, { upsert: [frame] });
+  const tasks = fakeTasks();
+  const { hub } = await hubWith(tasks, [
+    fauxAssistantMessage(
+      fauxToolCall('batch_generate_videos', {
+        jobs: [{ prompt: '她轻轻推开门', first_frame_id: frame.id, name: 'S01' }],
+      }),
+    ),
+    say('等你确认视频提示词'),
+  ]);
+  await hub.send(board.id, { text: '做成视频' });
+  const view = await settled(hub, board.id);
+  const card = view.entries.find((e) => e.kind === 'tool' && e.tool === 'batch_generate_videos' && e.status === 'waiting');
+  assert.ok(card?.kind === 'tool' && card.approval?.prompts?.length === 1);
+  assert.deepEqual([card.approval.prompts[0].label, card.approval.prompts[0].text], ['S01', '她轻轻推开门']);
+  await hub.approve(board.id, card.id, true, ['她推开门走进雨夜街头']);
+  assert.equal(tasks.created.length, 1);
+  assert.equal(tasks.created[0].op === 'video.generate' && tasks.created[0].prompt, '她推开门走进雨夜街头');
+});
+
+test('generate_video supports retry_of and stops once retry budget is exhausted', async () => {
+  const board = await projects.create('video-retry-of');
+  const frame = {
+    id: 'frame0000v1',
+    kind: 'image' as const,
+    x: 0,
+    y: 0,
+    w: 512,
+    h: 288,
+    createdAt: 1,
+    asset: { id: 'aframe0000v1', url: '/files/aframe0000v1.png', kind: 'image' as const, mime: 'image/png', width: 1280, height: 720 },
+  };
+  const clip = (id: string, retryOf?: string) => ({
+    id,
+    kind: 'video' as const,
+    x: 600,
+    y: 0,
+    w: 512,
+    h: 288,
+    createdAt: 1,
+    ...(retryOf ? { retryOf } : {}),
+    asset: { id: `asset-${id}`, url: `/files/${id}.mp4`, kind: 'video' as const, mime: 'video/mp4', width: 1280, height: 720 },
+  });
+  await projects.patchItems(board.id, { upsert: [frame, clip('clip0'), clip('clip1', 'clip0'), clip('clip2', 'clip1')] });
+  const tasks = fakeTasks();
+  const { hub } = await hubWith(tasks, [
+    fauxAssistantMessage(fauxToolCall('generate_video', { prompt: '重做这一段', image_ids: [frame.id], retry_of: 'clip0' })),
+    say('已提交重做'),
+    fauxAssistantMessage(fauxToolCall('generate_video', { prompt: '超过上限再试', image_ids: [frame.id], retry_of: 'clip2' })),
+    say('需要你决定'),
+  ]);
+  await hub.send(board.id, { text: '重做第一段' });
+  const okView = await settled(hub, board.id);
+  const okTool = okView.entries.find((e) => e.kind === 'tool' && e.tool === 'generate_video');
+  assert.ok(okTool?.kind === 'tool' && okTool.status === 'done' && okTool.items?.[0]);
+  assert.equal((await projects.get(board.id))!.items.find((i) => i.id === okTool.items![0])?.retryOf, 'clip0');
+  await hub.send(board.id, { text: '重做超出预算那一段' });
+  const limitView = await settled(hub, board.id);
+  const blockedTool = limitView.entries.filter((e) => e.kind === 'tool' && e.tool === 'generate_video').at(-1);
+  assert.ok(blockedTool?.kind === 'tool' && blockedTool.status === 'error');
+  assert.match(blockedTool.summary, /重试预算/);
+});
+
+test('taskGraph SSE events include reviewSignatures and execution budget state', async () => {
+  const board = await projects.create('sse-graph-budget');
+  await projects.patchItems(board.id, { upsert: [{ id: 'note-out', kind: 'text', text: '成品脚本', x: 0, y: 0, w: 100, h: 100, createdAt: 1 }] });
+  const { hub, emitted } = await hubWith(fakeTasks(), [
+    fauxAssistantMessage(
+      fauxToolCall('update_task_graph', {
+        action: 'plan',
+        revision: 0,
+        plan: {
+          objective: '剧本确认',
+          tasks: [{ id: 'script', objective: '确认剧本', dependencies: [], acceptanceCriteria: [{ id: 'taste', description: '用户认可剧本', validator: { kind: 'user' } }] }],
+        },
+      }),
+    ),
+    fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'start', revision: 1, id: 'script' })),
+    fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'outputs', revision: 2, id: 'script', outputs: ['note-out'] })),
+    say('请验收剧本'),
+  ], { sessionGenerationLimit: 12 });
+  await hub.send(board.id, { text: '提交脚本等待验收' });
+  await settled(hub, board.id);
+  const reviewing = emitted.findLast((e) => e.taskGraph?.tasks[0]?.status === 'reviewing');
+  assert.ok(reviewing?.taskGraph?.tasks[0]?.reviewSignatures?.taste, 'SSE taskGraph should include user reviewSignatures');
+  const budgetEvent = emitted.findLast((e) => e.execution !== undefined);
+  assert.equal(budgetEvent?.execution?.sessionGenerationLimit, 12);
 });

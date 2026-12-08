@@ -296,6 +296,23 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     assert.equal(cleared.status, 200);
     assert.equal((await (await request('/api/settings')).json()).agentApiKeyConfigured, false);
     assert.equal('agentApiKey' in JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')), false);
+    assert.equal((await request('/api/settings', 'PUT', { agentEmbeddingBaseUrl: 'ftp://invalid.example' })).status, 400);
+    const embeddingRes = await request('/api/settings', 'PUT', {
+      agentEmbeddingModel: 'text-embedding-3-small',
+      agentEmbeddingBaseUrl: 'https://embed.example.com/v1/',
+      agentEmbeddingApiKey: 'embed-secret-key',
+    });
+    assert.equal(embeddingRes.status, 200);
+    const embeddingSettings = await (await request('/api/settings')).json();
+    assert.equal(embeddingSettings.agentEmbeddingModel, 'text-embedding-3-small');
+    assert.equal(embeddingSettings.agentEmbeddingBaseUrl, 'https://embed.example.com/v1');
+    assert.equal(embeddingSettings.agentEmbeddingApiKeyConfigured, true);
+    assert.equal('agentEmbeddingApiKey' in embeddingSettings, false);
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')).agentEmbeddingApiKey, 'embed-secret-key');
+    const clearedEmbedding = await request('/api/settings', 'PUT', { clearAgentEmbeddingApiKey: true });
+    assert.equal(clearedEmbedding.status, 200);
+    assert.equal((await (await request('/api/settings')).json()).agentEmbeddingApiKeyConfigured, false);
+    assert.equal('agentEmbeddingApiKey' in JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')), false);
     const blocked = await request('/api/tasks', 'POST', { request: { op: 'image.generate', model: 'qwen', prompt: 'test' } });
     assert.equal(blocked.status, 400);
     assert.match((await blocked.json()).error, /commercial/i);

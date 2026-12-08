@@ -336,6 +336,21 @@ export const demoApi = {
   async approveAgent(): Promise<{ ok: true }> {
     return { ok: true };
   },
+  async taskFeedback(): Promise<never> {
+    throw offline();
+  },
+  async agentExperiences() {
+    return [];
+  },
+  async confirmAgentExperience(): Promise<never> {
+    throw offline();
+  },
+  async agentTraces() {
+    return [];
+  },
+  async traceFeedback(): Promise<never> {
+    throw offline();
+  },
 
   async modelInstall(): Promise<ModelInstallInfo> {
     return { mode: 'offline', reason: t('演示模式不连接本地服务：请在自己的机器上运行完整版'), source: 'huggingface', hfTokenConfigured: false, jobs: [] };

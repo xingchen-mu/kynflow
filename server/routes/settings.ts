@@ -8,6 +8,18 @@ import { RequestError } from '../workflows/index.ts';
 import { t } from '../i18n.ts';
 import type { Services } from '../services.ts';
 
+function normalizeHttpUrl(raw: string): string {
+  const input = raw.trim();
+  if (!input) return '';
+  try {
+    const u = new URL(input);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(t('只支持 http / https 地址'));
+    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+  } catch (err) {
+    throw new RequestError(t('地址格式不对：{message}', { message: (err as Error).message }));
+  }
+}
+
 export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, capabilities, agent, models }: Pick<Services, 'settings' | 'comfy' | 'assets' | 'capabilities' | 'agent' | 'models'>) {
   app.get('/api/settings', (c) => c.json(settings.value));
 
@@ -45,6 +57,8 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       agentReasoning?: boolean;
       agentEmbeddingModel?: string;
       agentEmbeddingBaseUrl?: string;
+      agentEmbeddingApiKey?: string;
+      clearAgentEmbeddingApiKey?: boolean;
       modelSource?: unknown;
       modelEndpoint?: string;
       hfToken?: string;
@@ -101,24 +115,15 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       body.agentContextWindow !== undefined ||
       body.agentReasoning !== undefined ||
       body.agentEmbeddingModel !== undefined ||
-      body.agentEmbeddingBaseUrl !== undefined;
+      body.agentEmbeddingBaseUrl !== undefined ||
+      body.agentEmbeddingApiKey !== undefined ||
+      body.clearAgentEmbeddingApiKey === true;
     if (agentChanged) {
       if (body.agentContextWindow !== undefined && body.agentContextWindow !== null && !isContextWindow(body.agentContextWindow)) {
         throw new RequestError(t('上下文长度要填 {min}–{max} 之间的整数（单位 token）', { min: CONTEXT_WINDOW.min, max: CONTEXT_WINDOW.max }));
       }
-      let baseUrl: string | undefined;
-      if (body.agentBaseUrl !== undefined) {
-        const input = body.agentBaseUrl.trim();
-        if (input) {
-          try {
-            const u = new URL(input);
-            if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(t('只支持 http / https 地址'));
-            baseUrl = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
-          } catch (err) {
-            throw new RequestError(t('地址格式不对：{message}', { message: (err as Error).message }));
-          }
-        } else baseUrl = '';
-      }
+      const baseUrl = body.agentBaseUrl !== undefined ? normalizeHttpUrl(body.agentBaseUrl) : undefined;
+      const embeddingBaseUrl = body.agentEmbeddingBaseUrl !== undefined ? normalizeHttpUrl(body.agentEmbeddingBaseUrl) : undefined;
       // A different model, endpoint or key means reopening conversations; approval and thinking apply in place.
       const model = () => {
         const { approvalMode: _a, thinking: _t, ...rest } = settings.agentConfig();
@@ -135,7 +140,9 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
         contextWindow: body.agentContextWindow,
         reasoning: typeof body.agentReasoning === 'boolean' ? body.agentReasoning : undefined,
         embeddingModel: typeof body.agentEmbeddingModel === 'string' ? body.agentEmbeddingModel : undefined,
-        embeddingBaseUrl: typeof body.agentEmbeddingBaseUrl === 'string' ? body.agentEmbeddingBaseUrl : undefined,
+        embeddingBaseUrl,
+        embeddingApiKey: typeof body.agentEmbeddingApiKey === 'string' ? body.agentEmbeddingApiKey : undefined,
+        clearEmbeddingApiKey: body.clearAgentEmbeddingApiKey === true,
       });
       if (model() === before) agent.refreshRuntime();
       else await agent.reconfigure();

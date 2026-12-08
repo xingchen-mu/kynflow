@@ -1,8 +1,10 @@
 import type {
   AgentCommand,
+  AgentExperience,
   AgentTaskGraph,
   AgentMemories,
   AgentMemory,
+  AgentRunTrace,
   MemoryScope,
   ApprovalMode,
   AgentEventData,
@@ -44,6 +46,8 @@ export type AgentSettingsPatch = {
   agentReasoning?: boolean;
   agentEmbeddingModel?: string;
   agentEmbeddingBaseUrl?: string;
+  agentEmbeddingApiKey?: string;
+  clearAgentEmbeddingApiKey?: boolean;
 };
 export type ModelSettingsPatch = {
   modelSource?: ModelSource;
@@ -165,6 +169,13 @@ const realApi = {
   deleteWorkflow: (id: string) => request<{ ok: true }>(`/api/workflows/${id}`, { method: 'DELETE' }),
 
   taskFeedback: (projectId: string, taskId: string, body: { sessionId: string; revision: number; criterionId: string; signature: string; verdict: 'pass' | 'fail'; note: string }) => request<AgentTaskGraph>(`/api/agent/${projectId}/tasks/${taskId}/feedback`, json('POST', body)),
+  agentExperiences: (projectId: string) => request<AgentExperience[]>(`/api/agent/${projectId}/experiences`),
+  confirmAgentExperience: (projectId: string, id: string, outcome: 'success' | 'failure') =>
+    request<AgentExperience>(`/api/agent/${projectId}/experiences/${encodeURIComponent(id)}/confirm`, json('POST', { outcome })),
+  agentTraces: (projectId: string, sessionId?: string) =>
+    request<AgentRunTrace[]>(`/api/agent/${projectId}/traces${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
+  traceFeedback: (projectId: string, runId: string, body: { verdict: 'accepted' | 'rejected' | 'mixed'; comment?: string; assetIds?: string[] }) =>
+    request<AgentRunTrace>(`/api/agent/${projectId}/traces/${encodeURIComponent(runId)}/feedback`, json('POST', body)),
   agentStatus: () => request<AgentStatus>('/api/agent/status'),
   agentExtensions: () => request<AgentExtension[]>('/api/agent/extensions'),
   agent: (projectId: string) => request<AgentView>(`/api/agent/${projectId}`),

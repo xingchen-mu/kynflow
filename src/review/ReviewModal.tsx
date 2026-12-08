@@ -6,6 +6,7 @@ import { revealItems } from '../canvas/view';
 import { Modal } from '../components/Modal';
 import { t } from '../i18n';
 import { patchItem, useStore } from '../store';
+import { CriticSummary } from './CriticSummary';
 
 type Filter = 'all' | 'unreviewed' | 'pass' | 'fail';
 
@@ -124,11 +125,15 @@ export function ReviewModal() {
                       ) : (
                         <img src={thumbUrl(asset.url)} alt="" loading="lazy" />
                       )}
-                      {item.review && (
+                      {item.review ? (
                         <span className={`review-badge ${item.review.verdict}`}>
                           {item.review.verdict === 'pass' ? t('通过') : t('不通过')}
                         </span>
-                      )}
+                      ) : item.critic ? (
+                        <span className={`review-badge critic ${item.critic.verdict}`}>
+                          {item.critic.verdict === 'pass' ? t('审查通过') : t('审查未通过')}
+                        </span>
+                      ) : null}
                       {asset.kind === 'video' && (
                         <span className="review-kind">
                           <Film />
@@ -139,6 +144,7 @@ export function ReviewModal() {
                       <span className="review-name" title={item.name ?? item.id}>
                         {item.name ?? item.id}
                       </span>
+                      {item.critic && <CriticSummary critic={item.critic} compact />}
                       {failed && item.review && (
                         <div className="review-fail">
                           <select
