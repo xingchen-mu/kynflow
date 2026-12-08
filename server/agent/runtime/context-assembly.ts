@@ -7,7 +7,7 @@ import { buildFocusedContext, buildTaskContext } from '../context.ts';
 import { ContextBuilder, contextBlock, estimateContextTokens } from '../context-builder.ts';
 import { speedNote } from '../estimate.ts';
 import type { ExperienceStore } from '../experience.ts';
-import type { MemoryHit, MemoryStore } from '../memory.ts';
+import { formatMemoryHit, type MemoryHit, type MemoryStore } from '../memory.ts';
 import { systemPrompt } from '../prompt.ts';
 import type { SkillEngine } from '../skills.ts';
 import { ToolExecutionError } from '../tool-errors.ts';
@@ -187,7 +187,15 @@ export async function buildHarnessContext(params: {
       s.harnessMemoryCache = { key: cacheKey, hits };
     }
   }
-  if (hits.length) groups.set('memory', hits.slice(0, 5).map((hit) => contextBlock(`memory:${hit.id}`, JSON.stringify(hit), false, 0.5)));
+  const inSystemPrompt = s.agent.state.systemPrompt ?? '';
+  const recalled = hits
+    .filter((hit) => {
+      const inPrompt = inSystemPrompt.includes(`[${hit.id} ·`);
+      if (!inPrompt) return true;
+      return hit.kind === 'entity' && Boolean(hit.hasWiki);
+    })
+    .slice(0, 5);
+  if (recalled.length) groups.set('memory', recalled.map((hit) => contextBlock(`memory:${hit.id}`, formatMemoryHit(hit), false, 0.5)));
   // System already contains pinned memory. History stays in Pi's messages; reserve it once.
   const textMessages = messages.map((message) => JSON.stringify(message, (key, value) => (key === 'data' ? undefined : value))).join('\n');
   const images = messages.reduce((count, message) => count + (Array.isArray(message.content) ? message.content.filter((part) => part.type === 'image').length : 0), 0);

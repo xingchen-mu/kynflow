@@ -13,6 +13,7 @@ import {
   COMPACT_AT,
   CONTEXT,
   EVENT,
+  HANDOFF,
   IMAGE_DROPPED,
   KEEP_RESULTS,
   MAX_ERROR_CHARS,
@@ -204,7 +205,13 @@ export function transcriptText(messages: AgentMessage[], max: number): string {
   for (const m of messages) {
     if (m.role === 'user') {
       const text = textOf(m.content).trim();
-      lines.push(SUMMARY.test(text) ? `【之前的整理】${summaryText(text)}` : `【用户】${clip(text, 2000)}`);
+      lines.push(
+        SUMMARY.test(text)
+          ? `【之前的整理】${summaryText(text)}`
+          : HANDOFF.test(text)
+            ? `【阶段交接】${handoffText(text)}`
+            : `【用户】${clip(text, 2000)}`,
+      );
     } else if (m.role === 'toolResult') lines.push(`【结果】${clip(textOf(m.content), 800)}`);
     else if (m.role === 'assistant') {
       for (const c of m.content) {
@@ -219,6 +226,14 @@ export function transcriptText(messages: AgentMessage[], max: number): string {
 /** A summary message without its tags and the user's words carried in it. */
 export function summaryText(message: string): string {
   return message.replace(/^<canvas_summary>\n?/, '').replace(/\n?<\/canvas_summary>$/, '').replace(SAID, '').replace(WORDS_HEAD, '').trim();
+}
+
+export function handoffText(message: string): string {
+  return message.replace(/^<canvas_handoff>\n?/, '').replace(/\n?<\/canvas_handoff>$/, '').trim();
+}
+
+export function handoffMessage(body: string): string {
+  return `<canvas_handoff>\n${body.trim()}\n</canvas_handoff>`;
 }
 
 /**
@@ -311,6 +326,7 @@ export function userEntry(m: UserMessage): AgentEntry {
   const event = EVENT.exec(raw.trim());
   if (event) return { kind: 'event', id: `u${m.timestamp}`, text: event[1].trim().split('\n')[0], at: m.timestamp };
   if (SUMMARY.test(raw.trim())) return { kind: 'event', id: `u${m.timestamp}`, text: t('较早的对话已整理成摘要，助手按摘要继续'), detail: summaryText(raw.trim()), at: m.timestamp };
+  if (HANDOFF.test(raw.trim())) return { kind: 'event', id: `u${m.timestamp}`, text: t('已清理上下文并交接进入下一阶段'), detail: handoffText(raw.trim()), at: m.timestamp };
   const selection = CONTEXT.exec(raw)?.[1]?.split(',').filter(Boolean) ?? [];
   return { kind: 'user', id: `u${m.timestamp}`, text: raw.replace(CONTEXT, ''), ...(selection.length ? { selection } : {}), at: m.timestamp };
 }
@@ -330,7 +346,7 @@ export function sessionTitle(messages: AgentMessage[]): string {
   for (const m of messages) {
     if (m.role !== 'user') continue;
     const raw = textOf(m.content).replace(CONTEXT, '').trim();
-    if (!raw || EVENT.test(raw) || SUMMARY.test(raw)) continue;
+    if (!raw || EVENT.test(raw) || SUMMARY.test(raw) || HANDOFF.test(raw)) continue;
     const line = raw.replace(/\s+/g, ' ');
     return line.length > TITLE_CHARS ? `${line.slice(0, TITLE_CHARS)}…` : line;
   }

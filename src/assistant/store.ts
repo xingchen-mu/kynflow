@@ -231,6 +231,7 @@ export async function send() {
       useAgent.setState({ draft: '' });
       if (builtin === 'new') return newSession();
       if (builtin === 'condense') return condenseNow(command.rest);
+      if (builtin === 'handoff') return handoffNow(command.rest);
       // /plan alone switches it; with words after it, switches it on and sends them.
       await setPlan(command.rest ? true : !plan);
       return command.rest ? sendText(command.rest) : undefined;
@@ -344,6 +345,19 @@ export async function condenseNow(focus: string) {
   } catch (err) {
     toast((err as Error).message, 'error');
     useAgent.setState((s) => ({ condense: s.condense ? { ...s.condense, busy: false } : null }));
+  }
+}
+
+/** Stage-boundary lossless context reset & handoff into the next stage. */
+export async function handoffNow(nextStage?: string) {
+  const { projectId, running } = useAgent.getState();
+  if (!projectId || running) return;
+  try {
+    await api.handoffAgent(projectId, nextStage?.trim() || undefined);
+    await refreshAgent();
+    toast(t('已完成阶段交接并重置上下文'), 'success');
+  } catch (err) {
+    toast((err as Error).message, 'error');
   }
 }
 

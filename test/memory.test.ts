@@ -5,9 +5,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 process.env.DATA_DIR ??= mkdtempSync(join(tmpdir(), 'kynflow-memory-test-'));
-const { MemoryStore, memoryBlock, memoryPromotions, describeMemory } = await import('../server/agent/memory.ts');
+const { MemoryStore, memoryBlock, memoryPromotions, describeMemory, formatMemoryHit, promptMemoryIds } = await import('../server/agent/memory.ts');
+const { buildHarnessContext } = await import('../server/agent/runtime/context-assembly.ts');
+const { SkillEngine, defaultSkillsRoot } = await import('../server/agent/skills.ts');
+const { ExperienceStore } = await import('../server/agent/experience.ts');
 const { readMemoryUpdates } = await import('../server/agent/runtime.ts');
-const { isActiveEntity, isActiveMemory } = await import('../shared/types.ts');
+const { isActiveEntity, isActiveMemory, ENTITY_WIKI_CHARS } = await import('../shared/types.ts');
 
 const store = () => new MemoryStore(mkdtempSync(join(tmpdir(), 'kynflow-memory-')));
 const board = 'board00001';
@@ -485,4 +488,149 @@ test('concurrent MemoryStore.detail() calls on the same scope file preserve all 
   assert.equal(after.entries.find((e) => e.id === first.id)?.useCount, 2);
   assert.equal(after.entries.find((e) => e.id === second.id)?.useCount, 2);
 });
+
+test('weighted eviction preserves frequently read entries over newer unused ones', async () => {
+  const m = store();
+  await m.apply(board, [
+    { action: 'add', scope: 'user', type: 'preference', text: '高频偏好：'.padEnd(280, '甲') },
+    { action: 'add', scope: 'user', type: 'preference', text: '次新偏好：'.padEnd(280, '乙') },
+  ]);
+  const [hot, cold] = (await m.read('user', board)).entries;
+  await m.detail(board, hot.id);
+  await m.detail(board, hot.id);
+  await m.apply(board, [
+    { action: 'add', scope: 'user', type: 'preference', text: '新偏好一：'.padEnd(280, '丙') },
+    { action: 'add', scope: 'user', type: 'preference', text: '新偏好二：'.padEnd(280, '丁') },
+  ]);
+  const after = (await m.read('user', board)).entries;
+  assert.ok(after.some((e) => e.id === hot.id && isActiveMemory(e)), 'frequently read entry survives eviction');
+  assert.ok(after.some((e) => e.id === cold.id && !isActiveMemory(e)), 'unused entry is evicted first');
+});
+
+test('entity wiki dossiers, [[id]] cross-links, search indexing, and L4 truncation work together', async () => {
+  const m = store();
+  await m.applyEntities(board, [
+    { action: 'add', kind: 'character', name: '林晚', summary: '女主' },
+    { action: 'add', kind: 'scene', name: '天台咖啡馆', summary: '雨夜聚点' },
+  ]);
+  const [charEntity, sceneEntity] = (await m.read('board', board)).entities;
+  const tooLong = await m.applyEntities(board, [{ action: 'update', id: charEntity.id, wiki: '档'.repeat(ENTITY_WIKI_CHARS + 1) }]);
+  assert.match(tooLong.refused[0], /档案不超过/);
+
+  const ok = await m.applyEntities(board, [
+    {
+      action: 'update',
+      id: charEntity.id,
+      wiki: `## 外观与关系\n常在 [[${sceneEntity.id}]] 等人，穿深蓝色风衣，左腕有旧手表。`,
+    },
+  ]);
+  assert.equal(ok.done.length, 1);
+
+  const hits = await m.search(board, { text: '旧手表' });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].id, charEntity.id);
+  assert.equal(hits[0].hasWiki, true);
+
+  const detail = await m.detail(board, charEntity.id);
+  assert.ok(detail?.linkedEntities?.some((x) => x.id === sceneEntity.id && x.name === '天台咖啡馆'));
+  const text = describeMemory(detail!);
+  assert.match(text, /档案：\n## 外观与关系/);
+  assert.match(text, /关联设定：\n- \[.*\] 场景 · 天台咖啡馆/);
+
+  // L4 loose entries truncate under L4_LOOSE_LIMIT (1000 for board) while keeping pinned & high-retention items.
+  for (let i = 0; i < 8; i++) {
+    await m.apply(board, [{ action: 'add', scope: 'board', type: 'decision', text: `第${i}条决策：${'内容'.repeat(90)}` }]);
+  }
+  const boardMem = await m.read('board', board);
+  const userMem = await m.read('user', board);
+  const block = memoryBlock(boardMem, undefined, userMem);
+  assert.match(block, new RegExp(`\\[${charEntity.id} · 人物 · 有档案\\] 林晚：女主`));
+  assert.match(block, /另有 \d+ 条记忆未在提示词展开/);
+  const ids = promptMemoryIds(boardMem, undefined, userMem);
+  assert.ok(ids.entries.size < boardMem.entries.filter(isActiveMemory).length);
+});
+
+test('buildHarnessContext deduplicates L4 entries and formats recalled L3 memories compactly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-harness-mem-'));
+  const m = new MemoryStore(dir);
+  await m.applyEntities(board, [{ action: 'add', kind: 'character', name: '林晚', summary: '女主' }]);
+  const [entity] = (await m.read('board', board)).entities;
+  await m.apply(board, [
+    { action: 'add', scope: 'board', type: 'setting', text: '林晚在雨夜穿着红色围巾', entityId: entity.id },
+    { action: 'add', scope: 'board', type: 'decision', text: '雨夜镜头统一采用冷色调灯光' },
+  ]);
+  const [l3Entry, l4Entry] = (await m.read('board', board)).entries;
+  const formatted = formatMemoryHit({
+    kind: 'entry',
+    scope: 'board',
+    id: l3Entry.id,
+    text: l3Entry.text,
+    at: l3Entry.at,
+    by: 'assistant',
+    active: true,
+    type: 'setting',
+    entityId: entity.id,
+    entityName: '林晚',
+  });
+  assert.match(formatted, /\[.* · 画布 · 设定\] 林晚在雨夜穿着红色围巾（挂在「林晚」下）/);
+
+  const projectData = { id: board, name: 'Test', items: [], createdAt: 1, updatedAt: 1 };
+  const prompt = memoryBlock(await m.read('board', board), undefined, await m.read('user', board));
+  const fakeSession = {
+    projectId: board,
+    sessionId: 's1',
+    createdAt: 1,
+    title: '',
+    agent: { state: { systemPrompt: prompt, tools: [] } },
+    running: false,
+    interrupt: new AbortController(),
+    usage: { tokens: 0, cost: 0 },
+    archived: [],
+    autoRuns: 0,
+    calls: [],
+    commercial: false,
+    lang: 'zh',
+    todos: [],
+    taskGraph: { version: 1 as const, revision: 0, objective: '', tasks: [] },
+    activeSkills: [],
+    trace: [],
+    traceDropped: 0,
+    generationClaims: new Set<string>(),
+    approvalControllers: new Set(),
+    generationReservations: 0,
+    toolFailures: new Map(),
+    plan: false,
+    checkpoints: {},
+    intent: '雨夜 红色围巾 冷色调',
+    selection: ['item1'],
+  } as unknown as Parameters<typeof buildHarnessContext>[0]['s'];
+
+  const ctx = await buildHarnessContext({
+    deps: {
+      projects: { get: async () => projectData } as never,
+      tasks: { list: () => [] } as never,
+      assets: {} as never,
+      workflows: {} as never,
+    } as never,
+    s: fakeSession,
+    messages: [],
+    profile: 'enhanced',
+    enhancement: 'targeted',
+    contextMode: 'providers',
+    skills: new SkillEngine(defaultSkillsRoot(dir)),
+    experience: new ExperienceStore(dir),
+    memory: m,
+    memoryVersion: 1,
+    modelName: 'test/model',
+    runLimits: { durationMs: 60_000, toolCalls: 20, modelCalls: 10, generations: 10 },
+    availableTools: [],
+    seriesOf: async () => undefined,
+    syncGraph: async () => projectData as never,
+    recordTrace: () => {},
+  });
+  assert.match(ctx, /林晚在雨夜穿着红色围巾/, 'L3 attached fact is recalled');
+  assert.doesNotMatch(ctx, new RegExp(l4Entry.id), 'L4 entry already in system prompt is deduplicated');
+  assert.doesNotMatch(ctx, /"entityId":/, 'compact text format replaces raw JSON');
+});
+
 

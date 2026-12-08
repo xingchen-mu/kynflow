@@ -623,6 +623,8 @@ export const ENTITY_KINDS: MemoryEntityKind[] = ['character', 'scene', 'prop', '
 /** Characters of an entity's name and summary; the summary is shown in the prompt index, cut if longer. */
 export const ENTITY_NAME_CHARS = 40;
 export const ENTITY_SUMMARY_CHARS = 240;
+export const ENTITY_WIKI_CHARS = 2400;
+export const MAX_ENTITY_LINKS = 16;
 /** Active entities on a board; older unpinned ones are archived when a new one would exceed this. */
 export const MAX_ENTITIES = 30;
 
@@ -633,14 +635,18 @@ export interface MemoryRef {
 }
 
 /**
- * A named thing the board keeps coming back to. Facts about it hang off it (MemoryEntry.entityId), so the
- * prompt only carries an index and the details are read when needed.
+ * A named thing the board keeps coming back to. Facts about it hang off it (MemoryEntry.entityId) and
+ * longer structured notes live in `wiki`, so the prompt only carries an index and details are read on demand.
  */
 export interface MemoryEntity {
   id: string;
   kind: MemoryEntityKind;
   name: string;
   summary: string;
+  /** Structured Markdown dossier (read on demand, excluded from L4 prompt index). */
+  wiki?: string;
+  /** Cross-linked entity IDs (from explicit links or `[[id]]` references inside `wiki`). */
+  links?: string[];
   refs: MemoryRef[];
   at: number;
   by: 'assistant' | 'user';
@@ -749,6 +755,20 @@ export interface MemoryPromotion {
   why?: string;
   /** The boards it was found on. */
   boards: { id: string; name: string }[];
+  at: number;
+  /** Whether suggested by lexical cross-board rule or offline dreaming pass. */
+  source?: 'rule' | 'dream';
+}
+
+export interface DreamResult {
+  ran: boolean;
+  reason?: string;
+  memoryDone: string[];
+  memoryRefused: string[];
+  entityDone: string[];
+  entityRefused: string[];
+  experiencesRefined: number;
+  promotionsSuggested: number;
   at: number;
 }
 

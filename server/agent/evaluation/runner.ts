@@ -11,8 +11,8 @@ import { SettingsStore } from '../../settings.ts';
 import { AgentHub, type AgentHubOptions } from '../runtime.ts';
 import { MemoryStore } from '../memory.ts';
 import { MockComfyServer, benchmarkWorkflows } from './mock-comfy.ts';
-import { evaluateBenchmark } from './metrics.ts';
-import type { AgentBenchmarkCase, BenchmarkObservation } from './types.ts';
+import { evaluateBenchmark, trialReliability } from './metrics.ts';
+import type { AgentBenchmarkCase, BenchmarkObservation, BenchmarkResult } from './types.ts';
 import { MOCK_PROTOCOL_INSTRUCTIONS } from './protocol.ts';
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -104,4 +104,18 @@ export async function runBenchmarkCase(spec: AgentBenchmarkCase, options: { mode
     client.close();
   }
   return { result: evaluateBenchmark(spec, observation, options.profile, options.mode), observation, mockRequests: mock.submissions.length };
+}
+
+/** Runs one case `trials` times (1..10) and computes pass@k / pass^k reliability. */
+export async function runBenchmarkTrials(
+  spec: AgentBenchmarkCase,
+  options: Parameters<typeof runBenchmarkCase>[1] & { trials: number },
+) {
+  const k = Math.max(1, Math.min(10, Math.round(options.trials)));
+  const results: BenchmarkResult[] = [];
+  for (let i = 0; i < k; i++) {
+    const { result } = await runBenchmarkCase(spec, options);
+    results.push(result);
+  }
+  return { results, reliability: trialReliability(results) };
 }

@@ -18,6 +18,7 @@ const SLOT = COMMAND_SLOT[lang];
 const BUILTIN_TEXT: Record<BuiltinCommand, string> = {
   plan: t('切换计划模式；后面跟一句话就打开计划模式并发出去'),
   condense: t('把较早的对话整理成摘要；后面可以写重点保留什么'),
+  handoff: t('阶段交接重置：整理记忆后清空旧对话，带着任务图与定稿进入下一阶段'),
   new: t('开始新对话'),
 };
 

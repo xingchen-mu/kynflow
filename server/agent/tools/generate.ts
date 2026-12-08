@@ -467,7 +467,7 @@ export function generateTools(deps: CanvasDeps, writer: ResultWriter, host: Tool
     }>({
       name: 'run_workflow',
       label: msg('运行工作流'),
-      description: '运行 list_workflows 里列出的工作流，结果放到画布上并连线。提交后立刻返回新节点 id。图片、视频输入按工作流里的顺序传节点 id。重做检查不通过的节点时传 retry_of=<那个节点 id>（次数记在它身上）。',
+      description: '运行 list_workflows 里列出的工作流，结果放到画布上并连线。提交后立刻返回新节点 id。图片、视频输入按工作流里的顺序传节点 id。重做检查不通过的节点时传 retry_of=<那个节点 id>（次数记在它身上）。\n示例：{"workflow_id":"qwen-edit","image_ids":["img1"],"prompt":"把图1中的主角外套换成深蓝风衣","aspect":"16:9","group":"角色换装"}',
       parameters: {
         type: 'object',
         properties: {
@@ -695,7 +695,8 @@ export function generateTools(deps: CanvasDeps, writer: ResultWriter, host: Tool
         (host === 'panel'
           ? '这一步很耗 GPU，会先在面板上请用户确认：调用后告诉用户在等他确认，然后结束这一轮；用户确认后会自动提交，全部结束时你会收到通知。' +
             '确认卡弹出后又重做了某个镜头的首帧时（name 和 group 跟原来一样），不用重新提交：用户确认时会自动换成重做后的版本。再调用一次会让之前没确认的卡作废。'
-          : `这一步很耗 GPU（一块 GPU 排队跑，get_context 里有实测速度，返回结果里有这一批的预计时间），调用前先跟用户确认。提交后立刻返回；${afterBatch}`),
+          : `这一步很耗 GPU（一块 GPU 排队跑，get_context 里有实测速度，返回结果里有这一批的预计时间），调用前先跟用户确认。提交后立刻返回；${afterBatch}`) +
+        '\n示例：{"jobs":[{"first_frame_id":"kf1","prompt":"主角缓缓抬头望向雨夜霓虹，镜头缓慢推进，雨声轻柔","duration":5,"name":"S01"}],"quality":"480p"}',
       parameters: {
         type: 'object',
         properties: {

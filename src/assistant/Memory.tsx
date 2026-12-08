@@ -1,4 +1,4 @@
-import { Layers, Monitor, Pin, Plus, Trash2, User } from 'lucide-react';
+import { Layers, Monitor, Pin, Plus, Sparkles, Trash2, User } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   type AgentMemories,
@@ -6,6 +6,7 @@ import {
   ENTITY_KINDS,
   ENTITY_NAME_CHARS,
   ENTITY_SUMMARY_CHARS,
+  ENTITY_WIKI_CHARS,
   ENTRY_CHARS,
   MAX_ENTITIES,
   MEMORY_LIMIT,
@@ -97,6 +98,7 @@ export function MemoryModal({ projectId, onClose }: { projectId: string; onClose
   const [memory, setMemory] = useState<AgentMemories | null>(null);
   const [saved, setSaved] = useState<AgentMemories | null>(null);
   const [busy, setBusy] = useState(false);
+  const [dreaming, setDreaming] = useState(false);
   const [seriesList, setSeriesList] = useState<Series[]>([]);
   const [promotions, setPromotions] = useState<MemoryPromotion[]>([]);
   const [newSeries, setNewSeries] = useState('');
@@ -201,6 +203,27 @@ export function MemoryModal({ projectId, onClose }: { projectId: string; onClose
     }
   };
 
+  const runDream = async () => {
+    setDreaming(true);
+    try {
+      const res = await api.dreamAgentMemory(projectId);
+      const [m, next] = await Promise.all([api.agentMemory(projectId), api.memoryPromotions(projectId)]);
+      setMemory(m);
+      setSaved(m);
+      setPromotions(next);
+      if (!res.ran) {
+        toast(t('复盘整理未运行（{reason}）', { reason: res.reason ?? 'skipped' }), 'info');
+      } else {
+        const changes = res.entityDone.length + res.memoryDone.length + res.experiencesRefined + res.promotionsSuggested;
+        toast(changes ? t('复盘整理完成，更新了 {n} 项', { n: changes }) : t('复盘整理完成，暂无需要更新的内容'), 'success');
+      }
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setDreaming(false);
+    }
+  };
+
   /** What a ref points at, when the item or asset is still on this board. */
   const refOf = (ref: MemoryRef) => {
     const item = ref.itemId ? items.find((i) => i.id === ref.itemId) : undefined;
@@ -227,10 +250,13 @@ export function MemoryModal({ projectId, onClose }: { projectId: string; onClose
       onClose={onClose}
       footer={
         <>
+          <button className="btn ghost" disabled={!memory || busy || dreaming} onClick={() => void runDream()}>
+            <Sparkles /> {dreaming ? t('整理中…') : t('整理复盘')}
+          </button>
           <button className="btn ghost" onClick={onClose}>
             {t('取消')}
           </button>
-          <button className="btn primary" disabled={!memory || busy} onClick={() => void save()}>
+          <button className="btn primary" disabled={!memory || busy || dreaming} onClick={() => void save()}>
             {t('保存')}
           </button>
         </>
@@ -350,6 +376,30 @@ export function MemoryModal({ projectId, onClose }: { projectId: string; onClose
                             placeholder={t('一句简介，一眼能认出它是什么')}
                             onChange={(ev) => editEntity(scope, i, { summary: ev.target.value })}
                           />
+                          <details className="mem-wiki">
+                            <summary>{e.wiki ? t('详细档案（已写 {n} 字）', { n: e.wiki.length }) : t('展开详细档案（Wiki）')}</summary>
+                            <textarea
+                              className="mem-body"
+                              value={e.wiki ?? ''}
+                              rows={4}
+                              maxLength={ENTITY_WIKI_CHARS}
+                              placeholder={t('结构化档案（Markdown，可用 [[实体id]] 交叉链接其它设定；按需读取，不占常驻提示词）')}
+                              onChange={(ev) => editEntity(scope, i, { wiki: ev.target.value || undefined })}
+                            />
+                            {e.links && e.links.length > 0 && (
+                              <div className="mem-refs">
+                                <span className="mem-refs-label">{t('互链')}</span>
+                                {e.links.map((targetId) => {
+                                  const target = live.find(({ e: item }) => item.id === targetId)?.e;
+                                  return (
+                                    <span key={targetId} className="mem-ref">
+                                      {target ? `${ENTITY_KIND_LABEL[target.kind]} · ${target.name}` : targetId}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </details>
                           {e.refs.length > 0 && (
                             <div className="mem-refs">
                               <span className="mem-refs-label">{t('关联')}</span>

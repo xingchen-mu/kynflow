@@ -138,6 +138,44 @@ export class ToolRunner {
     return structured ? parseStructuredCritique(text, { ...request, criteria: request.criteria!, model: criticName }) : parseCritique(text, { ...request, model: criticName });
   }
 
+  /** Isolated multimodal analysis request: consumes raw images in a clean context and returns concise text. */
+  async analyzeMedia(s: Session, request: { prompt: string; images: { data: string; mimeType: string }[] }, signal?: AbortSignal): Promise<string> {
+    const analyst = this.c.modelRuntime.criticModel;
+    if (!analyst) throw new Error('隔离画面分析需要支持图片输入的模型');
+    const analystName = `${analyst.provider}/${analyst.id}`;
+    this.c.checkRunBudget(s);
+    s.controller?.reserve('modelCalls');
+    const reply = await this.c.modelRuntime.models.completeSimple(
+      analyst,
+      {
+        systemPrompt: '你是多模态素材分析员。仅依据输入图片与音视频时间轴客观拆解画面构图、人物特征、动作节奏、机位与台词/声音线索，给出简洁、结构化、可直接用于创作或分镜的中文摘要，不编造未看见的内容。',
+        messages: [
+          {
+            role: 'user',
+            timestamp: Date.now(),
+            content: [
+              { type: 'text', text: request.prompt },
+              ...request.images.map((image): ImageContent => ({ type: 'image', ...image })),
+            ],
+          },
+        ],
+      },
+      { signal: AbortSignal.any([...(signal ? [signal] : []), ...(s.controller ? [s.controller.signal] : []), AbortSignal.timeout(60000)]), maxTokens: 3000 },
+    );
+    this.c.addUsage(s, reply);
+    this.c.recordTrace(s, {
+      type: 'model',
+      tool: 'analyze_media',
+      model: analystName,
+      ...traceUsage(reply),
+      ok: !['error', 'aborted', 'length'].includes(reply.stopReason),
+      ...(['error', 'aborted', 'length'].includes(reply.stopReason) ? { error: traceError(reply.errorMessage ?? `Analyze ${reply.stopReason}`) } : {}),
+    });
+    this.c.emit({ projectId: s.projectId, usage: s.usage });
+    if (['error', 'aborted', 'length'].includes(reply.stopReason)) throw new Error('画面分析未完成');
+    return reply.content.map((part) => (part.type === 'text' ? part.text : '')).join('').trim();
+  }
+
   /** What a tool call can reach: the board, the user's view, progress and finish notices. */
   createContext(s: Session, extra: Partial<ToolContext> = {}): ToolContext {
     return {
@@ -186,6 +224,7 @@ export class ToolRunner {
         },
         validateTask: (id) => this.validateTask(s, id),
         critique: (request, signal) => this.critique(s, request, signal),
+        analyzeMedia: (request, signal) => this.analyzeMedia(s, request, signal),
       },
       notify: (what, items) => this.c.watch(s, what, items),
       seen: (ids) => this.c.unwatch(s, ids),

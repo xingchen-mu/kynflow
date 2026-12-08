@@ -7,8 +7,10 @@ import {
   ENTITY_KINDS,
   ENTITY_NAME_CHARS,
   ENTITY_SUMMARY_CHARS,
+  ENTITY_WIKI_CHARS,
   ENTRY_CHARS,
   MAX_ENTITIES,
+  MAX_ENTITY_LINKS,
   MEMORY_LIMIT,
   MEMORY_TYPES,
   type MemoryEntity,
@@ -68,6 +70,8 @@ const DAY = 86_400_000;
 const MAX_HISTORY = 200;
 const MAX_ENTITY_HISTORY = 60;
 const MAX_REFS = 20;
+const L4_LOOSE_LIMIT: Record<MemoryScope, number> = { user: 800, series: 900, board: 1000 };
+const ENTITY_LINK_RE = /\[\[(e[\w-]+)\]\]/g;
 
 export interface MemoryOp {
   action: 'add' | 'update' | 'delete';
@@ -100,6 +104,8 @@ export interface EntityOp {
   kind?: MemoryEntityKind;
   name?: string;
   summary?: string;
+  wiki?: string;
+  links?: string[];
   refs?: MemoryRef[];
   /** The user explicitly asked for it; lets it through when automatic memory is off. */
   requestedByUser?: boolean;
@@ -123,6 +129,7 @@ export interface MemoryHit {
   by: 'assistant' | 'user';
   active: boolean;
   pinned?: boolean;
+  hasWiki?: boolean;
   type?: MemoryType;
   entityKind?: MemoryEntityKind;
   entityId?: string;
@@ -137,6 +144,8 @@ export interface MemoryDetail {
   chain: MemoryEntry[];
   /** For an entity: the facts attached to it. */
   facts: MemoryEntry[];
+  /** Resolved targets of `entity.links` (excluding self). */
+  linkedEntities?: { id: string; kind: MemoryEntityKind; name: string; summary: string }[];
 }
 
 const empty = (): AgentMemory => ({ auto: true, entries: [], entities: [] });
@@ -197,6 +206,36 @@ function recencyBoost(item: { at: number; lastUsedAt?: number; useCount?: number
   const fresh = 1 / (1 + Math.max(0, Date.now() - (item.lastUsedAt ?? item.at)) / (30 * DAY));
   const used = Math.min(1, Math.log1p(item.useCount ?? 0) / Math.log(6));
   return RECENCY_WEIGHT * fresh + USAGE_WEIGHT * used;
+}
+
+/** Combined retention score used for eviction and L4 ordering: frequent & confident items outlive stale unused ones. */
+export function retentionScore(
+  item: { at: number; lastUsedAt?: number; useCount?: number; confidence?: number },
+  now = Date.now(),
+): number {
+  const ageDays = Math.max(0, now - (item.lastUsedAt ?? item.at)) / DAY;
+  const freshness = 1 / (1 + ageDays / 30);
+  const usage = Math.min(2, Math.log1p(item.useCount ?? 0) * 1.1);
+  const cert = (item.confidence ?? 0.7) * 0.3;
+  return freshness + usage + cert;
+}
+
+/** Collects deduplicated cross-linked entity IDs from explicit `links` and `[[id]]` syntax in `wiki`. */
+export function extractEntityLinks(wiki: string | undefined, explicit?: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: unknown) => {
+    if (typeof id !== 'string') return;
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (Array.isArray(explicit)) for (const id of explicit) push(id);
+  if (wiki) {
+    for (const match of wiki.matchAll(ENTITY_LINK_RE)) push(match[1]);
+  }
+  return out.slice(0, MAX_ENTITY_LINKS);
 }
 
 /** Vectors of one scope's entries and entities, by id; rebuilt when the text or model changes. */
@@ -292,11 +331,15 @@ function sanitizeEntity(raw: unknown): MemoryEntity | undefined {
   const name = typeof r.name === 'string' ? r.name.trim() : '';
   if (!kind || !name) return undefined;
   const source = sourceOf(r.source);
+  const wiki = typeof r.wiki === 'string' && r.wiki.trim() ? r.wiki.trim().slice(0, ENTITY_WIKI_CHARS) : undefined;
+  const links = extractEntityLinks(wiki, r.links);
   return {
     id: typeof r.id === 'string' && r.id ? r.id : `e${nanoid(6)}`,
     kind,
     name: name.slice(0, ENTITY_NAME_CHARS),
     summary: typeof r.summary === 'string' ? r.summary.trim().slice(0, ENTITY_SUMMARY_CHARS) : '',
+    ...(wiki ? { wiki } : {}),
+    ...(links.length ? { links } : {}),
     refs: refsOf(r.refs),
     at: Number.isFinite(r.at) ? Number(r.at) : Date.now(),
     ...(r.pinned ? { pinned: true } : {}),
@@ -323,37 +366,47 @@ function checkEntities(raw: unknown[], before: MemoryEntity[]): MemoryEntity[] {
     }
     const name = String(r.name ?? old?.name ?? '').trim();
     const summary = String(r.summary ?? old?.summary ?? '').trim();
+    const rawWiki = r.wiki !== undefined ? String(r.wiki ?? '').trim() : (old?.wiki ?? '');
+    const wiki = rawWiki || undefined;
     const pinned = Boolean(r.pinned ?? old?.pinned);
     const archived = Boolean(r.archived ?? old?.archived);
     const refs = refsOf(r.refs ?? old?.refs);
     if (!name) {
       // A row the user added and left empty is dropped; a named entity cannot lose its name.
-      if (!old && !summary && !refs.length) continue;
+      if (!old && !summary && !wiki && !refs.length) continue;
       throw new RequestError(t('设定条目的名字不能是空的'));
     }
     if (name.length > ENTITY_NAME_CHARS) throw new RequestError(t('设定条目的名字不超过 {n} 字', { n: ENTITY_NAME_CHARS }));
     if (summary.length > ENTITY_SUMMARY_CHARS) throw new RequestError(t('设定条目的简介不超过 {n} 字', { n: ENTITY_SUMMARY_CHARS }));
+    if (wiki && wiki.length > ENTITY_WIKI_CHARS) throw new RequestError(t('设定条目的档案不超过 {n} 字', { n: ENTITY_WIKI_CHARS }));
+    const id = old?.id ?? `e${nanoid(6)}`;
+    const links = extractEntityLinks(wiki, r.links !== undefined ? r.links : old?.links).filter((target) => target !== id);
     const changed =
       !old ||
       old.name !== name ||
       old.kind !== kind ||
       old.summary !== summary ||
+      (old.wiki ?? '') !== (wiki ?? '') ||
+      JSON.stringify(old.links ?? []) !== JSON.stringify(links) ||
       Boolean(old.pinned) !== pinned ||
       Boolean(old.archived) !== archived ||
       JSON.stringify(old.refs) !== JSON.stringify(refs);
-    const id = old?.id ?? `e${nanoid(6)}`;
     seen.add(id);
     entities.push({
       id,
       kind,
       name,
       summary,
+      ...(wiki ? { wiki } : {}),
+      ...(links.length ? { links } : {}),
       refs,
       at: old ? (changed ? now : old.at) : now,
       by: old ? (changed ? 'user' : old.by) : 'user',
       ...(pinned ? { pinned: true } : {}),
       ...(archived ? { archived: true } : {}),
       ...(old?.source ? { source: old.source } : changed ? { source: { kind: 'user' as const } } : {}),
+      ...(old?.lastUsedAt ? { lastUsedAt: old.lastUsedAt } : {}),
+      ...(old?.useCount ? { useCount: old.useCount } : {}),
     });
   }
   if (entities.filter(isActiveEntity).length > MAX_ENTITIES) {
@@ -362,12 +415,14 @@ function checkEntities(raw: unknown[], before: MemoryEntity[]): MemoryEntity[] {
   return entities;
 }
 
-/** Archives the oldest active entries until the scope fits; pinned entries are left alone. */
+/** Archives the lowest-retention active entries until the scope fits; pinned entries are left alone. */
 function makeRoom(entries: MemoryEntry[], scope: MemoryScope, protect: Set<string>, at: number): string[] {
   const archived: string[] = [];
-  for (const entry of entries) {
+  const candidates = entries
+    .filter((entry) => isActiveMemory(entry) && !entry.pinned && !protect.has(entry.id))
+    .sort((a, b) => retentionScore(a, at) - retentionScore(b, at) || a.at - b.at);
+  for (const entry of candidates) {
     if (activeSize(entries) <= MEMORY_LIMIT[scope]) break;
-    if (!isActiveMemory(entry) || entry.pinned || protect.has(entry.id)) continue;
     entry.archived = true;
     entry.invalidAt = at;
     archived.push(entry.text);
@@ -375,12 +430,14 @@ function makeRoom(entries: MemoryEntry[], scope: MemoryScope, protect: Set<strin
   return archived;
 }
 
-/** Archives the oldest unpinned entities until there is room for the new one. */
-function makeEntityRoom(entities: MemoryEntity[], protect: Set<string>): number {
+/** Archives the lowest-retention unpinned entities until there is room for the new one. */
+function makeEntityRoom(entities: MemoryEntity[], protect: Set<string>, at = Date.now()): number {
   let archived = 0;
-  for (const entity of [...entities].sort((a, b) => a.at - b.at)) {
+  const candidates = entities
+    .filter((entity) => isActiveEntity(entity) && !entity.pinned && !protect.has(entity.id))
+    .sort((a, b) => retentionScore(a, at) - retentionScore(b, at) || a.at - b.at);
+  for (const entity of candidates) {
     if (entities.filter(isActiveEntity).length <= MAX_ENTITIES) break;
-    if (!isActiveEntity(entity) || entity.pinned || protect.has(entity.id)) continue;
     entity.archived = true;
     archived++;
   }
@@ -712,10 +769,16 @@ export class MemoryStore {
   }
 
   /** The assistant's changes to entities: add, update in place, or archive one; on the board or the series. */
-  async applyEntities(projectId: string, ops: EntityOp[], seriesId?: string): Promise<{ done: string[]; refused: string[] }> {
+  async applyEntities(
+    projectId: string,
+    ops: EntityOp[],
+    seriesId?: string,
+    origin?: MemoryOrigin,
+  ): Promise<{ done: string[]; refused: string[] }> {
     const done: string[] = [];
     const refused: string[] = [];
     if (!ops.length) return { done, refused };
+    const source = sourceOfOrigin(origin);
     for (const scope of ['series', 'board'] as const) {
       const mine = ops.filter((o) => (o.scope ?? 'board') === scope);
       if (!mine.length) continue;
@@ -731,7 +794,7 @@ export class MemoryStore {
         let changed = false;
         for (const op of mine) {
           const now = Date.now();
-          if (!memory.auto && !op.requestedByUser) {
+          if (!memory.auto && !op.requestedByUser && op.action !== 'delete') {
             refused.push(t('{where}：用户关掉了自动记忆；只有用户明确要求时才能写入', { where }));
             continue;
           }
@@ -778,29 +841,39 @@ export class MemoryStore {
             refused.push(t('设定条目的简介不超过 {n} 字，写短一些', { n: ENTITY_SUMMARY_CHARS }));
             continue;
           }
+          const rawWiki = op.wiki !== undefined ? op.wiki.trim() : (old?.wiki ?? '');
+          if (rawWiki.length > ENTITY_WIKI_CHARS) {
+            refused.push(t('设定条目的档案不超过 {n} 字，写短一些', { n: ENTITY_WIKI_CHARS }));
+            continue;
+          }
+          const wiki = rawWiki || undefined;
           const refs = op.refs ? refsOf(op.refs) : (old?.refs ?? []);
           if (op.action === 'add') {
             const clash = entities.find((e) => isActiveEntity(e) && e.kind === kind && same(e.name, name));
             if (clash) {
-              if (same(clash.summary, summary)) continue;
+              if (same(clash.summary, summary) && (clash.wiki ?? '') === (wiki ?? '')) continue;
               refused.push(
                 t('{where}里已经有{kind}「{name}」：用 update 改它（id {id}）', { where, kind: ENTITY_LABEL[kind], name, id: clash.id }),
               );
               continue;
             }
+            const id = `e${nanoid(6)}`;
+            const links = extractEntityLinks(wiki, op.links).filter((target) => target !== id);
             const snapshot = entities.map((e) => ({ ...e }));
             const entity: MemoryEntity = {
-              id: `e${nanoid(6)}`,
+              id,
               kind,
               name,
               summary,
+              ...(wiki ? { wiki } : {}),
+              ...(links.length ? { links } : {}),
               refs,
               at: now,
               by: 'assistant',
-              source: { kind: 'chat' },
+              source,
             };
             entities.push(entity);
-            const archived = makeEntityRoom(entities, new Set([entity.id]));
+            const archived = makeEntityRoom(entities, new Set([entity.id]), now);
             if (entities.filter(isActiveEntity).length > MAX_ENTITIES) {
               entities.splice(0, entities.length, ...snapshot);
               refused.push(t('{where}的设定条目已经满了（{n} 个），而且都置顶了：先删掉一些', { where, n: MAX_ENTITIES }));
@@ -812,10 +885,23 @@ export class MemoryStore {
             continue;
           }
           if (!old) continue;
-          if (old.name === name && old.summary === summary && old.kind === kind && JSON.stringify(old.refs) === JSON.stringify(refs)) {
+          const links = extractEntityLinks(wiki, op.links !== undefined ? op.links : old.links).filter((target) => target !== old.id);
+          if (
+            old.name === name &&
+            old.summary === summary &&
+            old.kind === kind &&
+            (old.wiki ?? '') === (wiki ?? '') &&
+            JSON.stringify(old.links ?? []) === JSON.stringify(links) &&
+            JSON.stringify(old.refs) === JSON.stringify(refs)
+          ) {
             continue;
           }
-          entities[entities.indexOf(old)] = { ...old, kind, name, summary, refs, at: now, by: 'assistant' };
+          const updated: MemoryEntity = { ...old, kind, name, summary, refs, at: now, by: 'assistant', source };
+          if (wiki) updated.wiki = wiki;
+          else delete updated.wiki;
+          if (links.length) updated.links = links;
+          else delete updated.links;
+          entities[entities.indexOf(old)] = updated;
           done.push(t('更新了{where}的{kind}「{name}」', { where, kind: ENTITY_LABEL[kind], name }));
           changed = true;
         }
@@ -863,7 +949,7 @@ export class MemoryStore {
         (e) => (isActiveMemory(e) || query.includeHistory) && (!query.entityId || e.entityId === query.entityId),
       );
       const texts = new Map<string, string>([
-        ...entities.map((e) => [`e${e.id}`, `${e.name} ${e.summary}`] as const),
+        ...entities.map((e) => [`e${e.id}`, `${e.name} ${e.summary} ${e.wiki ?? ''}`.trim()] as const),
         ...entries.map((e) => [`m${e.id}`, `${e.text} ${e.why ?? ''} ${names.get(e.entityId ?? '') ?? ''}`] as const),
       ]);
       const vector = texts.size && words.length && this.embedder ? await getQueryVector() : undefined;
@@ -876,7 +962,7 @@ export class MemoryStore {
         for (const token of list) counts.set(token, (counts.get(token) ?? 0) + 1);
         corpus.set(key, { text: normalize(text), length: list.length, counts });
       };
-      for (const entity of entities) addDoc(`e${entity.id}`, `${entity.name} ${entity.summary}`);
+      for (const entity of entities) addDoc(`e${entity.id}`, `${entity.name} ${entity.summary} ${entity.wiki ?? ''}`);
       for (const entry of entries) addDoc(`m${entry.id}`, `${entry.text} ${entry.why ?? ''} ${names.get(entry.entityId ?? '') ?? ''}`);
       const df = new Map<string, number>();
       for (const doc of corpus.values()) for (const token of doc.counts.keys()) df.set(token, (df.get(token) ?? 0) + 1);
@@ -909,6 +995,7 @@ export class MemoryStore {
           by: entity.by,
           active: isActiveEntity(entity),
           ...(entity.pinned ? { pinned: true } : {}),
+          ...(entity.wiki ? { hasWiki: true } : {}),
           entityKind: entity.kind,
           score: kw + semanticScore(sim) + recencyBoost(entity),
         });
@@ -1032,7 +1119,18 @@ export class MemoryStore {
           const used = { ...entity, useCount: (entity.useCount ?? 0) + 1, lastUsedAt: Date.now() };
           await this.write(scope, owner, { ...memory, entities: memory.entities.map((e) => (e.id === entity.id ? used : e)) });
           const facts = memory.entries.filter((e) => e.entityId === entity.id && isActiveMemory(e));
-          return { scope, entity: used, chain: [], facts };
+          const pool = new Map<string, MemoryEntity>();
+          for (const e of memory.entities) if (isActiveEntity(e)) pool.set(e.id, e);
+          if (scope === 'board' && seriesId) {
+            const seriesMem = await this.read('series', seriesId);
+            for (const e of seriesMem.entities) if (isActiveEntity(e) && !pool.has(e.id)) pool.set(e.id, e);
+          }
+          const linkedEntities = extractEntityLinks(used.wiki, used.links)
+            .filter((targetId) => targetId !== used.id)
+            .map((targetId) => pool.get(targetId))
+            .filter((target): target is MemoryEntity => Boolean(target))
+            .map((target) => ({ id: target.id, kind: target.kind, name: target.name, summary: target.summary }));
+          return { scope, entity: used, chain: [], facts, ...(linkedEntities.length ? { linkedEntities } : {}) };
         }
         const entry = memory.entries.find((e) => e.id === id);
         if (!entry) return undefined;
@@ -1109,41 +1207,104 @@ export function memoryPromotions(
     .slice(0, 20);
 }
 
+/** Selects L4 prompt-injected loose entries under `L4_LOOSE_LIMIT`, keeping pinned & high-retention items first. */
+function selectL4Entries(
+  entries: MemoryEntry[],
+  scope: MemoryScope,
+  knownEntities?: Set<string>,
+  now = Date.now(),
+): { shown: MemoryEntry[]; omittedCount: number } {
+  const candidates = entries.filter(
+    (e) => isActiveMemory(e) && (!knownEntities || !e.entityId || !knownEntities.has(e.entityId)),
+  );
+  if (!candidates.length) return { shown: [], omittedCount: 0 };
+  const ranked = [...candidates].sort(
+    (a, b) =>
+      Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+      retentionScore(b, now) - retentionScore(a, now) ||
+      b.at - a.at,
+  );
+  const limit = L4_LOOSE_LIMIT[scope];
+  const shown: MemoryEntry[] = [];
+  let chars = 0;
+  for (const entry of ranked) {
+    const size = entry.text.length + (entry.why?.length ?? 0);
+    if (shown.length > 0 && !entry.pinned && chars + size > limit) continue;
+    shown.push(entry);
+    chars += size;
+  }
+  return { shown, omittedCount: candidates.length - shown.length };
+}
+
+/** Exact IDs rendered in L4 `memoryBlock()`, so harness dynamic recall never duplicates them. */
+export function promptMemoryIds(
+  board: AgentMemory,
+  series: AgentMemory | undefined,
+  user: AgentMemory,
+): { entries: Set<string>; entities: Set<string> } {
+  const entryIds = new Set<string>();
+  const entityIds = new Set<string>();
+  for (const e of selectL4Entries(user.entries, 'user').shown) entryIds.add(e.id);
+  for (const [scope, m] of [
+    ...(series ? ([['series', series]] as const) : []),
+    ['board', board] as const,
+  ]) {
+    const activeEntities = m.entities.filter(isActiveEntity);
+    const known = new Set(activeEntities.map((e) => e.id));
+    for (const e of activeEntities) entityIds.add(e.id);
+    for (const e of selectL4Entries(m.entries, scope, known).shown) entryIds.add(e.id);
+  }
+  return { entries: entryIds, entities: entityIds };
+}
+
+/** Compact one-line format for dynamic recall hits injected into `<harness_context>`. */
+export function formatMemoryHit(hit: MemoryHit): string {
+  const where = hit.scope === 'board' ? '画布' : hit.scope === 'series' ? '系列' : '偏好';
+  const kindLabel = hit.kind === 'entity' ? (hit.entityKind ? ENTITY_LABEL[hit.entityKind] : '设定条目') : TYPE_LABEL[hit.type ?? 'setting'];
+  const tail = hit.kind === 'entity' ? `（详情用 read_memory ${hit.id}）` : hit.entityName ? `（挂在「${hit.entityName}」下）` : '';
+  return `- [${hit.id} · ${where} · ${kindLabel}] ${hit.text}${tail}`;
+}
+
 /** One entry as the model reads it in the prompt: id, type, date, author, and a low confidence when there is one. */
 const entryLine = (e: MemoryEntry) =>
   `- [${e.id} · ${TYPE_LABEL[e.type]} · ${date(e.at)} · ${e.by === 'user' ? '你' : '助手'}${lowConfidence(e)}] ${e.text}${e.why ? `（${e.why}）` : ''}`;
 
 /** Memory as the model reads it: an entity index, the unscoped facts in effect, and the ids to act on. */
 export function memoryBlock(board: AgentMemory, series: AgentMemory | undefined, user: AgentMemory): string {
-  const entries = (m: AgentMemory) => {
-    const active = m.entries.filter(isActiveMemory);
-    return active.length ? active.map(entryLine) : ['（空）'];
+  const formatLoose = (m: AgentMemory, scope: MemoryScope, known?: Set<string>) => {
+    const { shown, omittedCount } = selectL4Entries(m.entries, scope, known);
+    if (!shown.length) return ['（空）'];
+    return [
+      ...shown.map(entryLine),
+      ...(omittedCount > 0 ? [`- ……另有 ${omittedCount} 条记忆未在提示词展开，需要时用 search_memory 检索`] : []),
+    ];
   };
   const autoNote = (m: AgentMemory) =>
     m.auto ? [] : ['用户关掉了这部分的自动记忆：不要主动写入；用户明确要求时，用 remember 的 requested_by_user=true 记；delete 仍然可以。'];
   const section = (title: string, lines: string[], m: AgentMemory) => [`### ${title}`, ...lines, ...autoNote(m)].join('\n');
 
   /** A scope's entities first (details read on demand), then the facts not attached to one. */
-  const scopeLines = (m: AgentMemory) => {
+  const scopeLines = (m: AgentMemory, scope: 'series' | 'board') => {
     const entities = m.entities.filter(isActiveEntity).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.at - b.at);
     const known = new Set(entities.map((e) => e.id));
     const index = entities.map(
-      (e) => `- [${e.id} · ${ENTITY_LABEL[e.kind]}${e.pinned ? ' · 置顶' : ''}] ${e.name}${e.summary ? `：${clip(e.summary, 80)}` : ''}`,
+      (e) =>
+        `- [${e.id} · ${ENTITY_LABEL[e.kind]}${e.pinned ? ' · 置顶' : ''}${e.wiki ? ' · 有档案' : ''}] ${e.name}${e.summary ? `：${clip(e.summary, 80)}` : ''}`,
     );
-    // Facts attached to an entity are read on demand; only unscoped ones stay in the prompt.
-    const loose = m.entries.filter((e) => isActiveMemory(e) && (!e.entityId || !known.has(e.entityId)));
+    // Facts attached to an entity and entity Wiki dossiers are read on demand; only top loose entries stay in L4.
+    const looseLines = formatLoose(m, scope, known);
     return [
-      ...(index.length ? ['#### 设定条目（详情和挂在上面的事实用 read_memory <id> 读，或 search_memory 找）', ...index] : []),
+      ...(index.length ? ['#### 设定条目（详情、档案和挂在上面的事实用 read_memory <id> 读，或 search_memory 找）', ...index] : []),
       ...(index.length ? ['#### 其它记忆'] : []),
-      ...(loose.length ? loose.map(entryLine) : ['（空）']),
+      ...looseLines,
     ];
   };
   return [
     '## 记忆',
-    '下面是之前记下的，方括号里是 id、类型、写入日期和作者。只列出生效中的条目；它们可能过时：和画布内容、用户最新的话冲突时，以后者为准，并用 remember 更新或删掉旧的。设定条目的详情不在提示词里：需要时用 read_memory 读，或先用 search_memory 找。',
-    section('用户偏好（所有画布通用，scope user）', entries(user), user),
-    ...(series ? [section('系列设定（这个系列的所有画布共享，scope series）', scopeLines(series), series)] : []),
-    section('这块画布（scope board）', scopeLines(board), board),
+    '下面是之前记下的，方括号里是 id、类型、写入日期和作者。只列出生效中的条目；它们可能过时：和画布内容、用户最新的话冲突时，以后者为准，并用 remember 更新或删掉旧的。设定条目的详情、档案和部分非置顶条目不在提示词里：需要时用 read_memory 读，或先用 search_memory 找。',
+    section('用户偏好（所有画布通用，scope user）', formatLoose(user, 'user'), user),
+    ...(series ? [section('系列设定（这个系列的所有画布共享，scope series）', scopeLines(series, 'series'), series)] : []),
+    section('这块画布（scope board）', scopeLines(board, 'board'), board),
   ].join('\n');
 }
 
@@ -1154,9 +1315,14 @@ export function describeMemory(detail: MemoryDetail): string {
   if (detail.entity && !detail.entry) {
     const e = detail.entity;
     const refs = e.refs.map((r) => [r.itemId ? `节点 \`${r.itemId}\`` : '', r.assetId ? `素材 \`${r.assetId}\`` : ''].filter(Boolean).join('、')).filter(Boolean);
+    const linked = (detail.linkedEntities ?? []).map(
+      (target) => `- [${target.id}] ${ENTITY_LABEL[target.kind]} · ${target.name}${target.summary ? `：${clip(target.summary, 60)}` : ''}`,
+    );
     return [
       `设定条目 [${e.id}] ${ENTITY_LABEL[e.kind]} · ${e.name}（${where}${e.pinned ? ' · 置顶' : ''}${e.archived ? ' · 已归档' : ''}）`,
       `简介：${e.summary || '（没有）'}`,
+      ...(e.wiki ? [`档案：\n${e.wiki}`] : []),
+      ...(linked.length ? ['关联设定：', ...linked] : []),
       ...(refs.length ? [`关联：${refs.join('；')}`] : []),
       `作者：${e.by === 'user' ? '用户' : '助手'} · ${date(e.at)}`,
       `挂在上面的事实（${detail.facts.length} 条）：`,

@@ -6,6 +6,8 @@ export const BUILTIN_COMMANDS = {
   plan: ['计划', 'plan'],
   /** Condense the earlier conversation; text after it is what to keep in particular. */
   condense: ['整理', 'condense'],
+  /** Stage-boundary lossless context reset & handoff; text after it sets the next stage goal. */
+  handoff: ['交接', 'handoff'],
   /** Start a new conversation. */
   new: ['新对话', 'new'],
 } as const;

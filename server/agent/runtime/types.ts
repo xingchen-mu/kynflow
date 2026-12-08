@@ -34,6 +34,8 @@ export interface AgentHubOptions {
   evaluationInstructions?: string;
   budget?: RunLimits;
   sessionGenerationLimit?: number;
+  /** Enables automatic offline dreaming after runs/feedback; defaults to `!opts.models` so mock tests stay deterministic. */
+  autoDream?: boolean;
 }
 
 export const DEFAULT_MODEL = 'deepseek/deepseek-flash';
@@ -45,6 +47,8 @@ export const CONTEXT = /^<canvas_context(?: selection="([^"]*)")?>[\s\S]*?<\/can
 export const EVENT = /^<canvas_event>([\s\S]*)<\/canvas_event>$/;
 /** The condensed early part of a long conversation. */
 export const SUMMARY = /^<canvas_summary>[\s\S]*<\/canvas_summary>$/;
+/** Lossless stage-boundary handoff card after a clean context reset. */
+export const HANDOFF = /^<canvas_handoff>([\s\S]*?)<\/canvas_handoff>$/;
 /** User turns (typed or events) kept word for word when a long conversation is condensed. */
 export const KEEP_TURNS = 4;
 /** Context size (tokens of the last request) at which the early conversation is condensed, for large windows. */

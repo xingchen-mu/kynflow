@@ -1,5 +1,5 @@
 import { msg } from '../../../shared/i18n.ts';
-import { type AgentTodo, ENTRY_CHARS, MEMORY_LIMIT } from '../../../shared/types.ts';
+import { type AgentTodo, ENTITY_WIKI_CHARS, ENTRY_CHARS, MAX_ENTITY_LINKS, MEMORY_LIMIT } from '../../../shared/types.ts';
 import { t } from '../../i18n.ts';
 import type { EntityOp, MemoryHit, MemoryOp } from '../memory.ts';
 import { type CanvasTool, clip, tool } from './types.ts';
@@ -163,6 +163,8 @@ export function panelTools(): CanvasTool[] {
         kind?: EntityOp['kind'];
         name?: string;
         summary?: string;
+        wiki?: string;
+        links?: string[];
         refs?: { item_id?: string; asset_id?: string }[];
         requested_by_user?: boolean;
       }[];
@@ -170,10 +172,11 @@ export function panelTools(): CanvasTool[] {
       name: 'remember_entity',
       label: msg('设定条目'),
       description:
-        '把长期设定记成一个条目：人物、场景、道具或画风。条目只有名字和一句简介会进提示词，细节挂在条目下（用 remember 的 entity_id），需要时再读。' +
+        '把长期设定记成一个条目：人物、场景、道具或画风。条目只有名字和一句简介会进提示词索引，详细档案写进 wiki（Markdown，支持用 [[e_xxx]] 交叉引用其它设定条目）或挂在条目下的细节记忆（remember 的 entity_id），需要时用 read_memory 按需读取。' +
         'scope board（默认）只属于这块画布；人物、世界观、画风这类整个系列通用的设定用 scope series，系列里每块画布都能看到。' +
         '已经有同名的同类条目就用 update（id 见提示词里的设定条目）；用户改了主意就 update，不要新建。关联的画布节点或素材放 refs。' +
-        '用户关掉了自动记忆时，只有用户明确要求才能写，把 requested_by_user 设为 true。不要记画布上已有的内容。',
+        '用户关掉了自动记忆时，只有用户明确要求才能写，把 requested_by_user 设为 true。不要记画布上已有的内容。\n' +
+        '示例：{"changes":[{"action":"add","scope":"series","kind":"character","name":"林晚","summary":"22岁女主，短发，深蓝风衣","wiki":"## 外观\\n短发，常在 [[e_scene1]] 出现。"}]}',
       parameters: {
         type: 'object',
         properties: {
@@ -190,6 +193,13 @@ export function panelTools(): CanvasTool[] {
                 kind: { type: 'string', enum: ['character', 'scene', 'prop', 'style'], description: '人物 / 场景 / 道具 / 画风' },
                 name: { type: 'string', description: '名字，几个字' },
                 summary: { type: 'string', description: '一句简介：一眼能认出它是什么' },
+                wiki: { type: 'string', description: `可选：结构化 Markdown 详细档案（不超过 ${ENTITY_WIKI_CHARS} 字，可用 [[实体id]] 交叉链接其它设定）` },
+                links: {
+                  type: 'array',
+                  maxItems: MAX_ENTITY_LINKS,
+                  description: '可选：关联的其它设定条目 id 列表',
+                  items: { type: 'string' },
+                },
                 refs: {
                   type: 'array',
                   maxItems: 20,
@@ -220,6 +230,8 @@ export function panelTools(): CanvasTool[] {
           ...(c.kind ? { kind: c.kind } : {}),
           ...(c.name ? { name: c.name } : {}),
           ...(c.summary ? { summary: c.summary } : {}),
+          ...(c.wiki !== undefined ? { wiki: c.wiki } : {}),
+          ...(c.links ? { links: c.links } : {}),
           ...(c.refs
             ? {
                 refs: c.refs

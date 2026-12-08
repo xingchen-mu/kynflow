@@ -1,12 +1,13 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
 import { nanoid } from 'nanoid';
-import type { AgentEventData, AgentHarnessProfile, AgentTraceEvent, AgentView } from '../../../shared/types.ts';
+import type { AgentEventData, AgentHarnessProfile, AgentTraceEvent, AgentView, DreamResult } from '../../../shared/types.ts';
 import { t } from '../../i18n.ts';
 import { RequestError } from '../../workflows/index.ts';
 import type { CanvasDeps } from '../board.ts';
 import type { MemoryStore } from '../memory.ts';
 import { SUMMARY_PROMPT } from '../prompt.ts';
+import { taskGraphContext } from '../task-graph.ts';
 import type { CanvasTool } from '../tools/types.ts';
 import type { AgentTraceStore } from '../trace/store.ts';
 import { buildStateNote } from './context-assembly.ts';
@@ -15,6 +16,7 @@ import {
   drainQueued,
   entriesOf,
   estimateSessionSize,
+  handoffMessage,
   lastUsageSize,
   readMemoryUpdates,
   summaryMessage,
@@ -39,6 +41,7 @@ export interface CompactionDeps {
   seriesOf: (projectId: string) => Promise<string | undefined>;
   memoryText: (projectId: string) => Promise<string>;
   promptFor: (s: Pick<Session, 'projectId' | 'commercial' | 'lang'>) => Promise<string>;
+  dream?: (projectId: string) => Promise<DreamResult>;
   addUsage: (s: Session, m: AssistantMessage) => void;
   recordTrace: (s: Session, event: Omit<AgentTraceEvent, 'id' | 'runId' | 'at'>, runId?: string) => void;
   save: (s: Session) => Promise<void>;
@@ -183,4 +186,51 @@ export async function condenseSession(c: CompactionDeps, projectId: string, focu
   }
   if (result === 'short') throw new RequestError(t('对话还很短，没有可以整理的较早部分'));
   if (result === 'failed') throw new RequestError(t('整理摘要没成功，先保持原样'));
+}
+
+/**
+ * Lossless stage-boundary context reset: consolidates stage knowledge via DreamRunner first, then
+ * replaces message history with a compact structured handoff card and refreshed L4 system prompt.
+ */
+export async function handoffSession(
+  c: CompactionDeps,
+  projectId: string,
+  nextStage?: string,
+): Promise<{ ok: true; dreamed: boolean; archivedCount: number }> {
+  const s = await c.session(projectId);
+  const status = c.modelRuntime.status;
+  if (!status.ready) throw new RequestError(status.reason ?? t('画布助手还没有配置好'));
+  if (s.running) throw new RequestError(t('助手正在工作，等它停下来再交接重置'));
+
+  const dreamRes = c.dream ? await c.dream(projectId).catch(() => undefined) : undefined;
+  const dreamed = Boolean(dreamRes?.ran);
+  const old = s.agent.state.messages.filter((m) => m.role !== 'system');
+  const archivedRows = entriesOf(old, s, c.labels).map((e) => (e.kind === 'user' ? { ...e, rewind: undefined } : e));
+  const state = await buildStateNote(c.deps, s, old, c.profile);
+  const goal = nextStage?.trim().slice(0, 1000);
+
+  const sections = [
+    ...(goal ? [`## 下一阶段目标\n${goal}`] : []),
+    ...(s.taskGraph.tasks.length ? [`## 当前任务图\n${taskGraphContext(s.taskGraph).slice(0, 4000)}`] : []),
+    ...(state ? [state] : []),
+    '## 记忆与定稿状态\n上一阶段的决策、角色/场景/风格档案已沉淀至系统提示词「记忆」及实体 Wiki，需要细节时用 read_memory 或 search_memory 按需读取；画布上的最新定稿节点可用 read_board 查看。',
+  ];
+  const handoffMsg: UserMessage = {
+    role: 'user',
+    content: handoffMessage(sections.join('\n\n')),
+    timestamp: Date.now(),
+  };
+
+  s.archived = [...s.archived, ...archivedRows];
+  for (const m of old) if (m.role === 'user') delete s.checkpoints[m.timestamp];
+
+  const systems = s.agent.state.messages.filter((m) => m.role === 'system');
+  const prompt = await c.promptFor(s);
+  const head = systems[0] === s.agent.state.messages[0] ? [{ ...systems[0], content: prompt } as AgentMessage, ...systems.slice(1)] : systems;
+  s.agent.state.messages = [...head, handoffMsg];
+  s.contextStale = true;
+  s.harnessMemoryCache = undefined;
+  c.emit({ projectId: s.projectId, entry: userEntry(handoffMsg), context: null });
+  await c.save(s);
+  return { ok: true, dreamed, archivedCount: archivedRows.length };
 }
