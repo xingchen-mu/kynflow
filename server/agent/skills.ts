@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import fs, { lstat, readdir, realpath } from 'node:fs/promises';
+import fs, { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentSkillInfo } from '../../shared/types.ts';
@@ -85,8 +85,12 @@ export class SkillEngine {
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name)).slice(0, 100)) {
         if (!entry.isDirectory() || !ID.test(entry.name)) continue;
         const directory = join(root, entry.name);
-        const stat = await lstat(join(directory, 'SKILL.md')).catch(() => undefined);
-        const stamp = stat ? `${source}:${entry.name}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : `${source}:${entry.name}:missing`;
+        const skillPath = join(directory, 'SKILL.md');
+        const lst = await lstat(skillPath).catch(() => undefined);
+        const tgt = lst?.isSymbolicLink() ? await stat(skillPath).catch(() => undefined) : lst;
+        const stamp = lst
+          ? `${source}:${entry.name}:${lst.ino}:${lst.mtimeMs}:${lst.ctimeMs}:${tgt ? `${tgt.ino}:${tgt.size}:${tgt.mtimeMs}:${tgt.ctimeMs}` : 'dangling'}`
+          : `${source}:${entry.name}:missing`;
         candidates.push({ source, name: entry.name, directory, stamp });
       }
     }

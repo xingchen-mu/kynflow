@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -139,4 +139,33 @@ test('skill matching ignores generic Chinese UI commands, matches domain bigrams
   const noVisionCatalog = await skills.catalog(['read_guide', 'list_workflows', 'search_experiences']);
   assert.match(noVisionCatalog, /prompt-engineering/);
   assert.doesNotMatch(noVisionCatalog, /product-photography/);
+});
+
+test('SkillEngine cache invalidates when user skills are added, edited directly or via symlink, and removed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kynflow-skill-cache-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skills = new SkillEngine(root, join(root, 'empty-builtin'));
+  assert.deepEqual(await skills.list(), []);
+
+  await mkdir(join(root, 'alpha'));
+  const alphaFile = join(root, 'alpha', 'SKILL.md');
+  await writeFile(alphaFile, '---\nname: Alpha\ndescription: first desc\n---\nBody one.');
+  assert.equal((await skills.list()).map((s) => s.id).join(','), 'alpha');
+  assert.match(await skills.read('alpha'), /Body one/);
+
+  await writeFile(alphaFile, '---\nname: Alpha\ndescription: updated desc\n---\nBody two updated.');
+  assert.equal((await skills.list()).find((s) => s.id === 'alpha')?.description, 'updated desc');
+  assert.match(await skills.read('alpha'), /Body two updated/);
+
+  await mkdir(join(root, 'beta'));
+  const targetFile = join(root, 'beta', 'target.md');
+  await writeFile(targetFile, '---\nname: Beta\ndescription: symlinked skill\n---\nTarget body v1.');
+  await symlink('target.md', join(root, 'beta', 'SKILL.md'));
+  assert.match(await skills.read('beta'), /Target body v1/);
+
+  await writeFile(targetFile, '---\nname: Beta\ndescription: symlinked skill\n---\nTarget body version two modified.');
+  assert.match(await skills.read('beta'), /Target body version two modified/);
+
+  await rm(join(root, 'alpha'), { recursive: true, force: true });
+  assert.deepEqual((await skills.list()).map((s) => s.id), ['beta']);
 });

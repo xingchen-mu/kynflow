@@ -525,9 +525,10 @@ function clearArgs(value: unknown): { value: unknown; freed: number } {
  * calls context editing): the board can be read again, and notes and prompts are on it. The last `keep`
  * calls stay whole, and so do errors, which the panel shows. `cleared`: places changed; `freed`: characters.
  */
-export function clearOldToolUse(messages: AgentMessage[], keep = KEEP_RESULTS): { messages: AgentMessage[]; freed: number; cleared: number } {
+export function clearOldToolUse(messages: AgentMessage[], keep = KEEP_RESULTS, protectIds?: ReadonlySet<string>): { messages: AgentMessage[]; freed: number; cleared: number } {
   const calls = messages.flatMap((m) => (m.role === 'assistant' ? m.content.flatMap((c) => (c.type === 'toolCall' ? [c.id] : [])) : []));
   const kept = new Set(keep > 0 ? calls.slice(-keep) : []);
+  if (protectIds) for (const id of protectIds) kept.add(id);
   let freed = 0;
   let cleared = 0;
   const out = messages.map((m): AgentMessage => {
@@ -1119,7 +1120,13 @@ export class AgentHub {
 
   /** The board moved to another series (or its shared memory changed): the next message carries the fresh block. */
   noteMemoryChange(projectId: string) {
-    for (const s of this.live.values()) if (s.projectId === projectId) s.memoryNotice = true;
+    this.memoryVersion++;
+    for (const s of this.live.values()) {
+      if (s.projectId === projectId) {
+        s.memoryNotice = true;
+        s.harnessMemoryCache = undefined;
+      }
+    }
   }
 
   /** The user's edit in the memory page; the assistant reads it with their next message. */
@@ -1357,6 +1364,7 @@ export class AgentHub {
     s.planOff = false;
     s.checkpoints = {};
     s.contextStale = false;
+    s.harnessMemoryCache = undefined;
     s.autoRuns = 0;
     s.calls = [];
   }
@@ -1561,9 +1569,9 @@ export class AgentHub {
       },
       prepareNextTurnWithContext: async (turn) => {
         const before = s.agent.state.messages;
-        await this.manageContext(s);
+        const protectIds = new Set(turn.toolResults.map((r) => r.toolCallId));
+        await this.manageContext(s, protectIds);
         const updated = s.agent.state.messages !== before;
-        if (!updated && s.agent.state.thinkingLevel === this.thinking) return undefined;
         return {
           ...(updated ? { context: { ...turn.context, messages: s.agent.state.messages.slice() } } : {}),
           thinkingLevel: this.thinking,
@@ -1571,7 +1579,7 @@ export class AgentHub {
       },
       steeringMode: 'all',
       followUpMode: 'all',
-      // Only mutating / generation tools declare sequential executionMode; read-only tools can run concurrently.
+      // Only stateless tools marked parallelSafe run concurrently; stateful readOnly and mutating tools run sequentially.
       toolExecution: 'parallel',
       identity: { attribution: null },
       sessionId: projectId,
@@ -1769,7 +1777,7 @@ export class AgentHub {
       label: def.label,
       description: def.description,
       parameters: Type.Unsafe(parameters as unknown as TSchema),
-      ...(def.readOnly ? {} : { executionMode: 'sequential' as const }),
+      ...(def.parallelSafe ? {} : { executionMode: 'sequential' as const }),
       execute: async (_id, args, signal, onUpdate) => {
         this.checkRunBudget(s);
         s.controller?.reserve('toolCalls');
@@ -1921,6 +1929,7 @@ export class AgentHub {
   private async harnessContext(s: Session, messages: AgentMessage[] = []): Promise<string> {
     if (this.opts.profile === 'baseline') return '';
     const available = this.availableToolNames();
+    let board = s.taskGraph.tasks.length ? await this.syncGraph(s) : undefined;
     const active = s.taskGraph.tasks.find((t) => ['running', 'reviewing', 'ready'].includes(t.status));
     const matched = await this.skills.match(`${s.intent ?? ''} ${active?.objective ?? ''}`, available);
     const rawActive = !s.activeSkillsScope || s.activeSkillsScope === active?.id ? s.activeSkills : [];
@@ -1928,12 +1937,11 @@ export class AgentHub {
     const scopedActive = rawActive.filter((id) => allowedIds.has(id));
     if (rawActive.length !== scopedActive.length) s.activeSkills = s.activeSkills.filter((id) => allowedIds.has(id));
     if (!s.taskGraph.tasks.length && !scopedActive.length && !matched.length && (this.opts.enhancement === 'legacy' || !s.selection?.length)) return '';
-    const board = await this.syncGraph(s);
-    const syncedActive = s.taskGraph.tasks.find((t) => ['running', 'reviewing', 'ready'].includes(t.status));
+    board ??= await this.syncGraph(s);
     const composed = await this.skills.compose([...scopedActive, ...matched.map((skill) => skill.id)], available);
     const [skills, experiences] = await Promise.all([
       Promise.resolve(composed.map((skill) => ({ id: `${skill.id}@${skill.version}`, text: skill.instructions }))),
-      syncedActive ? this.experience.search(syncedActive.objective, 3, { model: this.state.model }) : Promise.resolve([]),
+      active ? this.experience.search(active.objective, 3, { model: this.state.model }) : Promise.resolve([]),
     ]);
     if (this.opts.enhancement === 'legacy') return buildTaskContext(s.taskGraph, board.items, skills, experiences, (item) => describeItem(this.deps, item, 220));
     const context = buildFocusedContext({ graph: s.taskGraph, items: board.items, skills, experiences, selection: s.selection, intent: s.intent }, (item) => describeItem(this.deps, item, 220));
@@ -1946,13 +1954,14 @@ export class AgentHub {
       const id = block.source.startsWith('专业技能') ? 'skills' : block.source.startsWith('相关历史经验') ? 'experience' : block.source.startsWith('相关素材') ? 'assets' : 'tasks';
       groups.set(id, [...(groups.get(id) ?? []), block]);
     }
-    const memoryQuery = (syncedActive?.objective ?? s.intent ?? '').trim();
-    const cacheKey = `${this.memoryVersion}:${s.runId ?? ''}:${memoryQuery}`;
+    const memoryQuery = (active?.objective ?? s.intent ?? '').trim();
     let hits: MemoryHit[] = [];
     if (memoryQuery) {
+      const seriesId = await this.seriesOf(s.projectId);
+      const cacheKey = `${this.memoryVersion}:${seriesId ?? ''}:${s.runId ?? ''}:${memoryQuery}`;
       if (s.harnessMemoryCache?.key === cacheKey) hits = s.harnessMemoryCache.hits;
       else {
-        hits = await this.memory.search(s.projectId, { text: memoryQuery }, await this.seriesOf(s.projectId));
+        hits = await this.memory.search(s.projectId, { text: memoryQuery }, seriesId);
         s.harnessMemoryCache = { key: cacheKey, hits };
       }
     }
@@ -2174,7 +2183,7 @@ export class AgentHub {
    * `compactAt`, the early conversation is condensed into a summary. Either one makes the next request
    * rebuild the cache, so each happens rarely and in one go.
    */
-  private async manageContext(s: Session) {
+  private async manageContext(s: Session, protectIds?: ReadonlySet<string>) {
     if (!this.model) return;
     const lastAssistant = s.agent.state.messages.findLast((m) => m.role === 'assistant') as AssistantMessage | undefined;
     const hitError = lastAssistant?.stopReason === 'error';
@@ -2182,13 +2191,17 @@ export class AgentHub {
     const prior = !s.contextStale ? lastUsageSize(s.agent.state.messages) : undefined;
     const size = hitError ? Math.max(prior ?? 0, this.estimateSessionSize(s)) : prior;
     if (size === undefined) return;
-    if (size >= this.compactAt) await this.compact(s, KEEP_TURNS);
-    else if (size >= this.clearAt) await this.clearOld(s);
+    if (size >= this.compactAt) {
+      const compacted = await this.compact(s, KEEP_TURNS);
+      if (compacted !== 'done') await this.clearOld(s, protectIds);
+    } else if (size >= this.clearAt) {
+      await this.clearOld(s, protectIds);
+    }
   }
 
   /** Clears old tool use when that frees enough to be worth a cache rebuild. */
-  private async clearOld(s: Session) {
-    const { messages, freed, cleared } = clearOldToolUse(s.agent.state.messages);
+  private async clearOld(s: Session, protectIds?: ReadonlySet<string>) {
+    const { messages, freed, cleared } = clearOldToolUse(s.agent.state.messages, KEEP_RESULTS, protectIds);
     if (freed < CLEAR_WORTH) return;
     s.agent.state.messages = messages;
     s.contextStale = true;

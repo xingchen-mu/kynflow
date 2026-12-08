@@ -473,3 +473,16 @@ test('searching across series, board, and user embeds the query text once instea
   assert.deepEqual(calls, [['主角造型']]);
 });
 
+test('concurrent MemoryStore.detail() calls on the same scope file preserve all useCount increments', async () => {
+  const m = store();
+  await m.apply(board, [
+    { action: 'add', scope: 'board', type: 'setting', text: '角色甲：红色风衣' },
+    { action: 'add', scope: 'board', type: 'setting', text: '角色乙：蓝色围巾' },
+  ]);
+  const [first, second] = (await m.read('board', board)).entries;
+  await Promise.all([m.detail(board, first.id), m.detail(board, second.id), m.detail(board, first.id), m.detail(board, second.id)]);
+  const after = await m.read('board', board);
+  assert.equal(after.entries.find((e) => e.id === first.id)?.useCount, 2);
+  assert.equal(after.entries.find((e) => e.id === second.id)?.useCount, 2);
+});
+
