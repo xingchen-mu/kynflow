@@ -129,7 +129,6 @@ export function Extensions() {
           <RefreshCw className={loading ? 'spin' : ''} />
         </button>
       </div>
-      <p className="agent-source-note">{t('安装下面任意一个助手，它就能通过 MCP 直接操作当前画布。')}</p>
       {loading && !extensions ? (
         <div className="agent-ext-loading">
           <Loader2 className="spin" /> {t('正在检测本机环境…')}

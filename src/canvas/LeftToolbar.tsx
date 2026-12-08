@@ -57,7 +57,7 @@ export function LeftToolbar() {
   };
   return (
     <div className="leftbar" data-ui>
-      <button className={`tool ${tool === 'select' ? 'on' : ''}`} data-tip={t('选择 (V)')} aria-label={t('选择 (V)')} onClick={() => useStore.setState({ tool: 'select' })}>
+      <button className={`tool tool-select ${tool === 'select' ? 'on' : ''}`} data-tip={t('选择 (V)')} aria-label={t('选择 (V)')} onClick={() => useStore.setState({ tool: 'select' })}>
         <MousePointer2 />
       </button>
       <button className={`tool ${tool === 'hand' ? 'on' : ''}`} data-tip={t('抓手 (H)')} aria-label={t('抓手 (H)')} onClick={() => useStore.setState({ tool: 'hand' })}>

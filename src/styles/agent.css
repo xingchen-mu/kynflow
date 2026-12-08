@@ -63,14 +63,16 @@
   z-index: 32;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 8px 10px 14px;
+  gap: 6px;
+  padding: 10px 10px 10px 14px;
   border-bottom: 1px solid var(--border);
 }
 
 .agent-logo {
   width: 16px;
   height: 16px;
+  display: block;
+  transform: translateY(-0.5px);
   color: var(--accent);
 }
 
@@ -96,6 +98,19 @@
   flex: 1;
 }
 
+.agent-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.agent-more-pop {
+  top: calc(100% + 4px);
+  right: 10px;
+  min-width: 176px;
+}
+
 .agent-usage {
   font-size: 11px;
   color: var(--text-3);
@@ -107,7 +122,7 @@
 .agent-sources {
   display: flex;
   gap: 4px;
-  padding: 8px 10px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -138,7 +153,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 14px;
+  padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -377,7 +392,7 @@
 .agent-log {
   flex: 1;
   overflow-y: auto;
-  padding: 10px 14px 6px;
+  padding: 12px 14px 8px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -391,7 +406,7 @@
   gap: 10px;
   text-align: center;
   color: var(--text-2);
-  padding: 0 8px;
+  padding: 0;
 }
 
 .agent-empty > svg {
@@ -425,9 +440,13 @@
   gap: 4px;
 }
 
+.agent-msg.user > .agent-chips {
+  padding-left: 20px;
+}
+
 .agent-bubble {
   position: relative;
-  padding: 1px 0 1px 17px;
+  padding: 1px 0 1px 20px;
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 18px;
@@ -439,8 +458,10 @@
 .agent-bubble::before {
   content: '›';
   position: absolute;
-  left: 3px;
-  top: 0;
+  left: 0;
+  top: -0.5px;
+  width: 14px;
+  text-align: center;
   color: var(--accent);
   font-weight: 600;
 }
@@ -449,7 +470,7 @@
   line-height: 1.62;
   color: var(--text);
   word-break: break-word;
-  padding-left: 17px;
+  padding-left: 20px;
   font-size: 12.8px;
 }
 
@@ -466,6 +487,7 @@
 .agent-error svg {
   width: 14px;
   height: 14px;
+  display: block;
   margin-top: 2px;
   color: var(--danger);
 }
@@ -506,6 +528,7 @@
 .agent-tool-icon svg {
   width: 13px;
   height: 13px;
+  display: block;
   color: var(--text-3);
 }
 
@@ -615,13 +638,14 @@
 .agent-thinking svg {
   width: 14px;
   height: 14px;
+  display: block;
 }
 
 .agent-setup {
   display: flex;
   gap: 8px;
   align-items: flex-start;
-  margin: 0 12px 8px;
+  margin: 0 14px 10px;
   padding: 9px 11px;
   border: 1px solid #5a4a2a;
   border-radius: 10px;
@@ -640,7 +664,7 @@
 
 .agent-input {
   border-top: 1px solid var(--border);
-  padding: 10px 12px 12px;
+  padding: 12px 14px;
   transition: border-color 0.15s, background 0.15s;
 }
 
@@ -659,7 +683,7 @@
   color: var(--text);
   font-size: 13.5px;
   line-height: 1.55;
-  padding: 2px 2px 8px;
+  padding: 0 0 8px;
 }
 
 .agent-input textarea:disabled {
@@ -696,18 +720,13 @@
   height: 12px;
 }
 
-.agent-hint {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
 .agent-input-bar > .btn.primary {
   margin-left: auto;
+}
+
+.agent-input-bar > .btn.primary svg {
+  display: block;
+  transform: translateY(-0.5px);
 }
 
 /* ---------------------------------------------------------------- command palette */

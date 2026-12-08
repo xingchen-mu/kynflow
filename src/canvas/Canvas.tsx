@@ -405,7 +405,6 @@ export function Canvas() {
       {items.length === 0 && !editing && (
         <div className="empty-hint">
           <div className="empty-title">{t('从一句话开始创作')}</div>
-          <div className="empty-sub">{t('从节点右侧拖出连线，在终点生成图片、视频、音频、3D 或文本；也可以把文件拖进画布')}</div>
         </div>
       )}
     </div>

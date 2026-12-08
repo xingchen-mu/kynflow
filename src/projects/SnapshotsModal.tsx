@@ -73,7 +73,6 @@ export function SnapshotsModal() {
   return (
     <Modal title={<><History /> {t('项目快照')}</>} onClose={close}>
       <section className="m-section">
-        <div className="m-help">{t('保存当前画布的完整状态，之后可以恢复，或从它复制出一条新分支。')}</div>
         <div className="m-row">
           <input className="m-input" value={name} placeholder={t('快照名称，例如：角色设定完成')} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void create()} />
           <button className="btn primary" onClick={() => void create()} disabled={!projectId || busy !== null}>{busy === 'create' ? <Loader2 className="spin" /> : <Plus />}{t('保存快照')}</button>

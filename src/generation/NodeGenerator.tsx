@@ -1,7 +1,7 @@
 import { ArrowUp, Clock, Copy, Layers, Loader2, Ratio, SlidersHorizontal, Sparkle, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { blockReason, isBlock, licenseLabel } from '../../shared/licenses';
-import { CARD_SIZE, thumbUrl } from '../../shared/media';
+import { thumbUrl } from '../../shared/media';
 import { isMediaKind } from '../../shared/media';
 import { toScreen } from '../../shared/geometry';
 import { parseStrictAspect, resolveWorkflowAspect, workflowAspectChoices, workflowControlsAspect } from '../../shared/workflows';
@@ -456,9 +456,7 @@ export function NodeGenerator() {
               onChange={(v) => setComposer({ duration: v })}
             />
           </>
-        ) : (
-          <span className="ng-kind-note">{CARD_SIZE[composer.mode].width} × {CARD_SIZE[composer.mode].height}</span>
-        )}
+        ) : null}
         <Dropdown
           value={isVideo ? Math.min(2, composer.count) : composer.count}
           options={countOptions.map((n) => ({ value: n, label: visual ? t(isImage ? '{n} 张' : '{n} 条', { n }) : t('{n} 个', { n }) }))}

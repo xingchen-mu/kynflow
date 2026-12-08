@@ -133,7 +133,6 @@ export function OutpaintPanel() {
     <div className="panel edit-panel" data-ui>
       <div className="edit-head">
         <div className="edit-title">{t('扩图')}</div>
-        <div className="edit-hint">{t('拖动虚线框的边或角设置扩展范围，也可以选一个比例')}</div>
       </div>
       <div className="edit-tools">
         <div className="chips">

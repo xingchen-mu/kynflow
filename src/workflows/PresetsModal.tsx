@@ -142,17 +142,9 @@ export function PresetsModal() {
   useEffect(() => void loadWorkflows(), []);
   const isReady = (p: PresetInfo) => caps?.comfyOnline && !p.missing.nodes.length && !p.missing.models.length && !p.missing.notes.length;
   const shown = presets.filter((p) => (cat === ALL || p.category === cat) && (!onlyReady || isReady(p)));
-  const readyCount = presets.filter(isReady).length;
   return (
     <Modal
-      title={
-        <>
-          {t('模板库')}
-          <span className="m-help title-sub">
-            {t('ComfyUI 官方模板 · 当前服务器可直接用 {readyCount} / {n} 个', { readyCount, n: presets.length })}
-          </span>
-        </>
-      }
+      title={t('模板库')}
       onClose={close}
       wide
     >
@@ -174,9 +166,6 @@ export function PresetsModal() {
         ))}
       </div>
       {!presets.length && <div className="m-help">{t('没有找到模板文件（presets/ 目录）。')}</div>}
-      <div className="m-help tpl-note">
-        {rich(t('缺少的模型可以一键下载到 ComfyUI 的模型目录（支持 hf-mirror 镜像，在设置里选下载源），也可以手动下载后放到对应的 {0} 文件夹。同名但精度不同（int8 / bf16 / fp8）或放在子文件夹里的模型会自动识别。'), [<code>models/…</code>])}
-      </div>
     </Modal>
   );
 }
