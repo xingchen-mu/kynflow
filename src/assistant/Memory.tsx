@@ -300,7 +300,6 @@ export function MemoryModal({ projectId, onClose }: { projectId: string; onClose
                   )}
                   {scope === 'series' && promotions.length > 0 && (
                     <div className="mem-promos">
-                      <div className="mem-note">{t('这几条在多块画布上分别记过：提升到系列后，系列里的画布都会用，不用各记一份。')}</div>
                       {promotions.map((candidate) => (
                         <div key={`${candidate.text}-${candidate.at}`} className="mem-card mem-promo">
                           <div className="mem-row">
@@ -322,7 +321,6 @@ export function MemoryModal({ projectId, onClose }: { projectId: string; onClose
                         <b>{t('设定条目')}</b>
                         <span className="mem-size">{t('{n}/{limit} 个', { n: live.length, limit: MAX_ENTITIES })}</span>
                       </div>
-                      <div className="mem-help">{t('只有名字和简介会进提示词。')}</div>
                       {!live.length && <div className="mem-empty">{t('还没有设定条目')}</div>}
                       {live.map(({ e, i }) => (
                         <div key={e.id || `entity-${i}`} className="mem-card">

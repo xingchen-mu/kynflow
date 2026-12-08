@@ -52,7 +52,6 @@ export function DemoBanner() {
     <div className="demo-bar">
       <span className="demo-tag">{t('演示模式')}</span>
       <span className="demo-lead">{t('AI 短剧制片台')}</span>
-      <span className="demo-note">{t('预置作品，不连 GPU · 每个结果都连回它的来源')}</span>
       <button className="demo-btn primary" onClick={watch} disabled={!hero}>
         <Clapperboard />
         {t('看成片')}

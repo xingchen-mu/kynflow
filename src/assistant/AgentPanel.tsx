@@ -1,4 +1,4 @@
-import { ArrowUp, BookOpen, Bot, Brain, Check, CircleAlert, ClipboardCheck, ClipboardList, FoldVertical, History, Loader2, Search, Square, SquarePen, X } from 'lucide-react';
+import { ArrowUp, BookOpen, Bot, Brain, Check, CircleAlert, ClipboardCheck, ClipboardList, FoldVertical, History, Loader2, MoreHorizontal, Search, Square, SquarePen, X } from 'lucide-react';
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AgentSkillInfo, AgentUsage, ApprovalMode } from '../../shared/types';
 import { Dropdown } from '../components/Dropdown';
@@ -99,6 +99,7 @@ export function AgentPanel() {
   const [skillQuery, setSkillQuery] = useState('');
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [history, setHistory] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   /** Thinking level and approval mode: changed here, saved as soon as they change. */
   const [tuning, setTuning] = useState<{ thinking: string; approval: ApprovalMode } | null>(null);
 
@@ -216,48 +217,82 @@ export function AgentPanel() {
           </span>
         )}
         <span className="agent-head-gap" />
-        {source === 'builtin' && (
-          <>
-            {usage.tokens > 0 && (
-              <span
-                className="agent-usage"
-                title={
-                  lang === 'zh'
-                    ? t('这段对话用掉的 tokens 和费用。tokens 不算命中缓存的部分，那部分几乎不花钱；费用按模型的公开价格估算，美元按 1:{rate} 换成人民币，以服务商账单为准', { rate: CNY_PER_USD })
-                    : t('这段对话用掉的 tokens 和费用。tokens 不算命中缓存的部分，那部分几乎不花钱；费用按模型的公开价格估算，以服务商账单为准')
-                }
+        <div className="agent-head-actions">
+          {source === 'builtin' && (
+            <>
+              <button
+                className="icon-btn small"
+                title={t('历史对话')}
+                onClick={() => {
+                  setMoreOpen(false);
+                  setHistory((shown) => !shown);
+                }}
+                disabled={!projectId || running}
               >
-                {usageText(usage)}
-              </span>
-            )}
-            <button className="icon-btn small" title={t('记忆：助手跨对话记住的偏好和决定')} onClick={() => setRemembering(true)} disabled={!projectId}>
-              <Brain />
-            </button>
-            <button className="icon-btn small" title={t('技能库：查看内置专业技能或创建自己的创作规范')} onClick={() => setSkillsOpen(true)}>
-              <BookOpen />
-            </button>
-            <button className="icon-btn small" title={t('经验与运行反馈：确认结果质量以优化工作流排序')} onClick={() => setFeedbackOpen(true)} disabled={!projectId}>
-              <ClipboardCheck />
+                <History />
+              </button>
+              <button className="icon-btn small" title={t('新对话')} onClick={() => void newSession()} disabled={!entries.length || running}>
+                <SquarePen />
+              </button>
+              <button
+                className="icon-btn small"
+                title={t('更多操作')}
+                onClick={() => {
+                  setHistory(false);
+                  setMoreOpen((shown) => !shown);
+                }}
+              >
+                <MoreHorizontal />
+              </button>
+            </>
+          )}
+          <button className="icon-btn small" title={t('收起')} onClick={() => toggleAgent(false)}>
+            <X />
+          </button>
+        </div>
+        {moreOpen && source === 'builtin' && (
+          <div className="menu agent-more-pop">
+            <button
+              className="menu-item"
+              disabled={!projectId}
+              onClick={() => {
+                setMoreOpen(false);
+                setRemembering(true);
+              }}
+            >
+              <Brain /> {t('记忆')}
             </button>
             <button
-              className="icon-btn small"
-              title={t('整理对话：把较早的部分整理成摘要，后面每次请求都更省')}
-              onClick={() => useAgent.setState({ condense: { focus: '', busy: false } })}
-              disabled={!ready || running || entries.length < 4 || condense !== null}
+              className="menu-item"
+              onClick={() => {
+                setMoreOpen(false);
+                setSkillsOpen(true);
+              }}
             >
-              <FoldVertical />
+              <BookOpen /> {t('技能库')}
             </button>
-            <button className="icon-btn small" title={t('历史对话')} onClick={() => setHistory((shown) => !shown)} disabled={!projectId || running}>
-              <History />
+            <button
+              className="menu-item"
+              disabled={!projectId}
+              onClick={() => {
+                setMoreOpen(false);
+                setFeedbackOpen(true);
+              }}
+            >
+              <ClipboardCheck /> {t('经验与运行反馈')}
             </button>
-            <button className="icon-btn small" title={t('新对话')} onClick={() => void newSession()} disabled={!entries.length || running}>
-              <SquarePen />
+            <button
+              className="menu-item"
+              disabled={!ready || running || entries.length < 4 || condense !== null}
+              onClick={() => {
+                setMoreOpen(false);
+                useAgent.setState({ condense: { focus: '', busy: false } });
+              }}
+            >
+              <FoldVertical /> {t('整理对话')}
             </button>
-          </>
+          </div>
         )}
-        <button className="icon-btn small" title={t('收起')} onClick={() => toggleAgent(false)}>
-          <X />
-        </button>
         {history && (
           <div className="agent-history-pop">
             <div className="agent-history-head">
@@ -278,7 +313,15 @@ export function AgentPanel() {
           </div>
         )}
       </div>
-      {history && <div className="agent-history-scrim" onClick={() => setHistory(false)} />}
+      {(history || moreOpen) && (
+        <div
+          className="agent-history-scrim"
+          onClick={() => {
+            setHistory(false);
+            setMoreOpen(false);
+          }}
+        />
+      )}
 
       <div className="agent-sources">
         {SOURCES.map((item) => (
@@ -312,7 +355,6 @@ export function AgentPanel() {
                     {s}
                   </button>
                 ))}
-                <p className="agent-empty-tip">{t('打 / 可以用命令，比如 /计划')}</p>
               </div>
             )}
             {entries.map((e) => (
@@ -508,6 +550,18 @@ export function AgentPanel() {
                   {t('上下文 {n}%', { n: full })}
                 </span>
               )}
+              {usage.tokens > 0 && (
+                <span
+                  className="agent-usage"
+                  title={
+                    lang === 'zh'
+                      ? t('这段对话用掉的 tokens 和费用。tokens 不算命中缓存的部分，那部分几乎不花钱；费用按模型的公开价格估算，美元按 1:{rate} 换成人民币，以服务商账单为准', { rate: CNY_PER_USD })
+                      : t('这段对话用掉的 tokens 和费用。tokens 不算命中缓存的部分，那部分几乎不花钱；费用按模型的公开价格估算，以服务商账单为准')
+                  }
+                >
+                  {usageText(usage)}
+                </span>
+              )}
               {execution && execution.sessionGenerationLimit > 0 && (execution.sessionGenerationAttempts > 0 || running) && (
                 <span
                   className={`agent-budget ${execution.sessionGenerationAttempts / execution.sessionGenerationLimit >= 0.8 ? 'full' : ''}`}
@@ -531,7 +585,6 @@ export function AgentPanel() {
                   })}
                 </span>
               )}
-              {running && <span className="agent-hint">{t('工作中，可以继续补充要求')}</span>}
               {running && (
                 <button className="btn ghost small" onClick={() => void stop()}>
                   <Square /> {t('停止')}

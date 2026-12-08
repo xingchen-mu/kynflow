@@ -375,8 +375,9 @@
 .empty-hint {
   position: absolute;
   left: 50%;
-  top: 40%;
+  top: 48%;
   transform: translate(-50%, -50%);
+  max-width: min(440px, calc(100% - 48px));
   text-align: center;
   pointer-events: none;
 }
@@ -385,12 +386,6 @@
   font-size: 24px;
   font-weight: 600;
   letter-spacing: 0.5px;
-}
-
-.empty-sub {
-  margin-top: 10px;
-  color: var(--text-3);
-  font-size: 13.5px;
 }
 
 /* item actions */

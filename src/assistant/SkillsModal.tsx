@@ -289,10 +289,6 @@ export function SkillsModal({
 
   return (
     <Modal wide title={t('技能库')} onClose={onClose}>
-      <p className="m-help fb-help">
-        {t('专业技能会在相关任务时自动注入，也可以在发送消息前手动挂载最多 3 个；只提供创作规范，不会授予额外工具权限。')}
-      </p>
-
       <div className="skills-bar">
         <div className="seg">
           <button className={filter === 'all' ? 'on' : ''} onClick={() => setFilter('all')}>
@@ -347,11 +343,8 @@ export function SkillsModal({
                   <div className="skills-item-top">
                     <span className="skills-item-name">{skill.name}</span>
                     {picked && <span className="fb-pill user">{t('已挂载')}</span>}
-                    <span className={`fb-pill ${skill.source === 'user' ? 'ok' : 'muted'}`}>
-                      {skill.source === 'user' ? t('我的') : t('内置')}
-                    </span>
+                    {skill.source === 'user' && filter === 'all' && <span className="fb-pill ok">{t('我的')}</span>}
                   </div>
-                  <div className="skills-item-desc">{skill.description}</div>
                 </button>
               );
             })
@@ -389,9 +382,6 @@ export function SkillsModal({
                       disabled={busy || !creating}
                       onChange={(e) => setDraft({ ...draft, id: e.target.value.toLowerCase() })}
                     />
-                    <small className="m-help">
-                      {creating ? t('小写字母、数字和连字符，创建后不可更改') : t('已创建技能的 ID 不可更改')}
-                    </small>
                   </label>
                 </div>
 
@@ -484,12 +474,9 @@ export function SkillsModal({
           ) : detail ? (
             <div className="skills-preview">
               <div className="skills-preview-head">
-                <div>
-                  <div className="skills-preview-title">
-                    <h3>{detail.name}</h3>
-                    <span className="fb-pill muted">{t('内置')}</span>
-                  </div>
-                  <code className="skills-id">{detail.id}</code>
+                <div className="skills-preview-title">
+                  <h3>{detail.name}</h3>
+                  <span className="fb-pill muted">{t('内置')}</span>
                 </div>
                 <div className="skills-preview-actions">
                   <button className="btn ghost small" onClick={() => onTogglePick(detail.id)}>
@@ -505,28 +492,31 @@ export function SkillsModal({
               <p className="skills-preview-desc">{detail.description}</p>
 
               {(detail.triggers?.length || detail.tools.length) ? (
-                <div className="skills-meta">
-                  {detail.triggers && detail.triggers.length > 0 && (
-                    <div className="skills-tags">
-                      <span className="skills-tags-label">{t('触发词')}</span>
-                      {detail.triggers.map((trigger) => (
-                        <span key={trigger} className="skills-tag">
-                          {trigger}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {detail.tools.length > 0 && (
-                    <div className="skills-tags">
-                      <span className="skills-tags-label">{t('依赖工具')}</span>
-                      {detail.tools.map((tool) => (
-                        <code key={tool} className="skills-tag mono">
-                          {tool}
-                        </code>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <details className="cfg-more">
+                  <summary>{t('详情')}</summary>
+                  <div className="skills-meta">
+                    {detail.triggers && detail.triggers.length > 0 && (
+                      <div className="skills-tags">
+                        <span className="skills-tags-label">{t('触发词')}</span>
+                        {detail.triggers.map((trigger) => (
+                          <span key={trigger} className="skills-tag">
+                            {trigger}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {detail.tools.length > 0 && (
+                      <div className="skills-tags">
+                        <span className="skills-tags-label">{t('依赖工具')}</span>
+                        {detail.tools.map((tool) => (
+                          <code key={tool} className="skills-tag mono">
+                            {tool}
+                          </code>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
               ) : null}
 
               <div className="skills-preview-body">
@@ -535,7 +525,7 @@ export function SkillsModal({
             </div>
           ) : (
             <div className="fb-empty">
-              <BookOpen /> {t('选择一个技能查看详情，或点击「新建技能」创建规范')}
+              <BookOpen />
             </div>
           )}
         </div>

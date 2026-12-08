@@ -13,7 +13,7 @@
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 5px 10px 5px 6px;
+  padding: 5px 10px 5px 8px;
   box-shadow: var(--shadow);
 }
 
@@ -184,6 +184,8 @@
 .pill svg {
   width: 15px;
   height: 15px;
+  display: block;
+  transform: translateY(-0.5px);
 }
 
 .pill.status.ok svg,
@@ -216,6 +218,7 @@ button.pill:hover {
 
 .zoom-val {
   min-width: 50px;
+  text-align: center;
   font-size: 12.5px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
@@ -247,6 +250,7 @@ button.pill:hover {
 .icon-btn svg {
   width: 16px;
   height: 16px;
+  display: block;
 }
 
 .icon-btn:disabled {
@@ -286,6 +290,8 @@ button.pill:hover {
 .menu-item svg {
   width: 15px;
   height: 15px;
+  display: block;
+  transform: translateY(-0.5px);
   color: var(--text-2);
 }
 
@@ -529,7 +535,7 @@ button.pill:hover {
   flex-direction: column;
   justify-content: flex-start;
   gap: 2px;
-  padding: 8px 5px;
+  padding: 8px 6px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -587,6 +593,11 @@ button.pill:hover {
 .tool svg {
   width: 18px;
   height: 18px;
+  display: block;
+}
+
+.tool.tool-select svg {
+  transform: translate(1px, 0.5px);
 }
 
 .tool-sep {

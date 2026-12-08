@@ -28,8 +28,6 @@ export const EN: Record<string, Translation> = {
   '加载画布失败：{message}': 'Could not load the board: {message}',
   '拖出一条线，在线的另一端生成新内容': 'Drag out a line to generate something new at its end',
   从一句话开始创作: 'Start with a sentence',
-  '从节点右侧拖出连线，在终点生成图片、视频、音频、3D 或文本；也可以把文件拖进画布':
-    'Drag a line from the right side of a node to generate an image, video, audio, 3D model or text at its end; you can also drop files onto the canvas',
   'ComfyUI 未连接': 'ComfyUI not connected',
   '{reason}（可在设置里关闭「只用可商用的模型」）': '{reason} (you can turn off "Commercial-use models only" in Settings)',
   '「{name}」还需要 {n} 个输入，按顺序选中后在生成节点里生成': [
@@ -174,9 +172,6 @@ export const EN: Record<string, Translation> = {
   先在图片上涂抹要修改的区域: 'Paint over the area to change first',
   描述一下涂抹区域要画什么: 'Describe what to paint in the masked area',
   这个工作流已被删除: 'This workflow was deleted',
-  涂抹要处理的区域: 'Paint over the area to process',
-  '涂抹要重画的区域，再描述想画的内容': 'Paint over the area to redraw, then describe what you want there',
-  '涂抹想去掉的物体，会用周围背景自然补全': 'Paint over objects to remove; the background fills in naturally',
   '画笔 (B)': 'Brush (B)',
   画笔: 'Brush',
   '橡皮 (E)': 'Eraser (E)',
@@ -188,7 +183,6 @@ export const EN: Record<string, Translation> = {
   '例如：一只戴墨镜的柯基': 'e.g. a corgi wearing sunglasses',
   生成: 'Generate',
   重绘: 'Inpaint',
-  '拖动虚线框的边或角设置扩展范围，也可以选一个比例': 'Drag the edges or corners of the dashed box to set how far to extend, or pick a ratio',
   '等比 1.5 倍': '1.5× all round',
   '等比 2 倍': '2× all round',
   '描述扩展区域的内容（可选），例如：远处是海边的落日': 'Describe the new area (optional), e.g. a sunset over the sea in the distance',
@@ -250,7 +244,6 @@ export const EN: Record<string, Translation> = {
   '会带上选中的 {n} 个节点': ['Includes the selected item', 'Includes the {n} selected items'],
   不带这个节点: 'Leave this item out',
   都不带: 'Leave them all out',
-  '工作中，可以继续补充要求': 'Working; you can add more instructions',
   '思考：关': 'Thinking: off',
   '思考：极低': 'Thinking: minimal',
   '思考：低': 'Thinking: low',
@@ -272,8 +265,6 @@ export const EN: Record<string, Translation> = {
   内置助手: 'Built-in assistant',
   扩展: 'Extensions',
   助手扩展: 'Assistant extensions',
-  '安装下面任意一个助手，它就能通过 MCP 直接操作当前画布。':
-    'Install any assistant below and it can work this canvas directly over MCP.',
   '正在检测本机环境…': 'Checking this machine…',
   '检测本机助手失败：{message}': 'Could not detect assistants: {message}',
   已安装: 'Installed',
@@ -579,11 +570,8 @@ export const EN: Record<string, Translation> = {
   '复制到我的工作流（可改参数）': 'Copy to My workflows (to change parameters)',
   '节点 {0}（在 ComfyUI Manager 里安装对应插件，或更新 ComfyUI）': 'Node {0} (install its custom nodes with ComfyUI Manager, or update ComfyUI)',
   模板库: 'Templates',
-  'ComfyUI 官方模板 · 当前服务器可直接用 {readyCount} / {n} 个': 'Official ComfyUI templates · {readyCount} of {n} ready on this server',
   只看可直接用的: 'Ready to use only',
   '没有找到模板文件（presets/ 目录）。': 'No template files found (presets/ folder).',
-  '缺少的模型可以一键下载到 ComfyUI 的模型目录（支持 hf-mirror 镜像，在设置里选下载源），也可以手动下载后放到对应的 {0} 文件夹。同名但精度不同（int8 / bf16 / fp8）或放在子文件夹里的模型会自动识别。':
-    'Missing models can be downloaded into ComfyUI\'s model folders in one click (hf-mirror is supported; pick the source in Settings), or downloaded by hand into the matching {0} folder. Models with the same name in another precision (int8 / bf16 / fp8) or in a subfolder are found automatically.',
   在浏览器里打开下载地址: 'Open the download link in the browser',
   '正在下载，查看进度': 'Downloading, see progress',
   '一键下载缺少的模型（{n}）': ['Download the missing model', 'Download the {n} missing models'],
@@ -599,7 +587,6 @@ export const EN: Record<string, Translation> = {
   分支: 'Branch',
   当前版本: 'Current version',
   '快照不存在': 'Snapshot not found',
-  '保存当前画布的完整状态，之后可以恢复，或从它复制出一条新分支。': 'Save the complete canvas state so you can restore it later or create a new branch from it.',
   '快照名称，例如：角色设定完成': 'Snapshot name, e.g. Character designs complete',
   保存快照: 'Save snapshot',
   历史快照: 'Snapshot history',
@@ -702,7 +689,7 @@ export const EN: Record<string, Translation> = {
   ],
   '助手正在工作，等它停下来再整理': 'The assistant is working; condense once it stops',
   '对话还很短，没有可以整理的较早部分': 'The conversation is still short; there is nothing earlier to condense',
-  '整理对话：把较早的部分整理成摘要，后面每次请求都更省': 'Condense: sum up the earlier conversation, so every request after costs less',
+  整理对话: 'Condense conversation',
   '整理较早的对话：重点保留什么（可以不填）': 'Condense the earlier conversation: anything to keep in particular? (optional)',
   整理: 'Condense',
 
@@ -720,7 +707,6 @@ export const EN: Record<string, Translation> = {
 
   // assistant: memory
   记忆: 'Memory',
-  '记忆：助手跨对话记住的偏好和决定': 'Memory: preferences and decisions the assistant keeps across conversations',
   '{n} 处改动': ['{n} change', '{n} changes'],
   这里不能写记忆: 'Memory cannot be written here',
   '没写入：{reason}': 'Not written: {reason}',
@@ -786,7 +772,6 @@ export const EN: Record<string, Translation> = {
   道具: 'Prop',
   风格: 'Look',
   '{n}/{limit} 个': ['{n}/{limit} entity', '{n}/{limit} entities'],
-  '只有名字和简介会进提示词。': 'Only the name and summary go into the prompt.',
   还没有设定条目: 'No entities yet',
   '名字，比如：林晚': 'Name, e.g. Lin Wan',
   '一句简介，一眼能认出它是什么': 'One line that identifies it',
@@ -824,8 +809,6 @@ export const EN: Record<string, Translation> = {
   '可信度 {n}%': 'Confidence {n}%',
   '可能和「{text}」重复（{sim}% 相近）': 'May repeat "{text}" ({sim}% alike)',
   '保留较新的，归档旧的': 'Keep the newer, archive the older',
-  '这几条在多块画布上分别记过：提升到系列后，系列里的画布都会用，不用各记一份。':
-    'These were written on several boards: promote them to the series so every board uses one copy.',
   '出现在：{boards}': 'On: {boards}',
   提升到系列: 'Promote to the series',
   '已加到系列记忆，保存后生效': 'Added to series memory; save to apply',
@@ -879,7 +862,6 @@ export const EN: Record<string, Translation> = {
   '上下文 {n}%': 'Context {n}%',
   '上下文用了 {used} tokens。到 {limit} 时会把较早的对话整理成摘要，用到一半时会先清掉旧的工具结果':
     'The context holds {used} tokens. At {limit} the earlier conversation is condensed into a summary; at half that, old tool results are cleared first',
-  '打 / 可以用命令，比如 /计划': 'Type / for commands, such as /plan',
   '想让助手做什么？打 / 用命令': 'What should the assistant do? Type / for commands',
   '切换计划模式；后面跟一句话就打开计划模式并发出去': 'Switch plan mode; with words after it, switch it on and send them',
   '把较早的对话整理成摘要；后面可以写重点保留什么': 'Condense the earlier conversation; add what to keep in particular',
@@ -1285,7 +1267,6 @@ export const EN: Record<string, Translation> = {
   还没有任务记录: 'No tasks yet',
   采样中: 'Sampling',
   'AI 短剧制片台': 'AI short-drama studio',
-  '预置作品，不连 GPU · 每个结果都连回它的来源': 'Preloaded work, no GPU · every result links back to its source',
   看成片: 'Watch the film',
   看全链路: 'See the whole chain',
   '看整张画布：每个结果是从哪一步来的': 'See the whole board: which step each result came from',
@@ -1299,7 +1280,6 @@ export const EN: Record<string, Translation> = {
   新的画布: 'Untitled board',
 
   // ---------------------------------------------------------------- agent settings, task graph, critic and feedback
-  '经验与运行反馈：确认结果质量以优化工作流排序': 'Experience & run feedback: confirm outcomes to improve workflow ranking',
   '本会话已提交 {used}/{limit} 次生成；本轮工具 {calls} 次、模型 {models} 次':
     'Session generations: {used}/{limit}; current run: {calls} tool calls, {models} model calls',
   '本会话已提交 {used}/{limit} 次生成': 'Session generations: {used}/{limit}',
@@ -1402,8 +1382,6 @@ export const EN: Record<string, Translation> = {
   '删除技能「{name}」？': 'Delete skill "{name}"?',
   技能已删除: 'Skill deleted',
   技能库: 'Skills library',
-  '专业技能会在相关任务时自动注入，也可以在发送消息前手动挂载最多 3 个；只提供创作规范，不会授予额外工具权限。':
-    'Relevant skills inject automatically, or you can attach up to 3 before sending. Skills add domain rules only and never grant tool permissions.',
   我的技能: 'My skills',
   内置技能: 'Built-in',
   '搜索技能名称、简介或触发词': 'Search skills by name, description, or trigger',
@@ -1417,8 +1395,6 @@ export const EN: Record<string, Translation> = {
   技能名称: 'Skill name',
   '例如：我家护肤品主图规范': 'e.g. Our skincare hero image spec',
   '技能 ID': 'Skill ID',
-  '小写字母、数字和连字符，创建后不可更改': 'Lowercase letters, digits, and hyphens; cannot be changed later',
-  '已创建技能的 ID 不可更改': 'ID cannot be changed after creation',
   简介: 'Description',
   '一句话说明适用场景与输出规范，用于自动匹配和目录展示': 'One-line summary for auto-matching and the catalog',
   '触发词（可选）': 'Triggers (optional)',
@@ -1432,10 +1408,8 @@ export const EN: Record<string, Translation> = {
   复制为我的技能: 'Duplicate as mine',
   触发词: 'Triggers',
   依赖工具: 'Required tools',
-  '选择一个技能查看详情，或点击「新建技能」创建规范': 'Select a skill to inspect, or click "New skill" to create one',
   '当前模型未启用视觉输入，无法使用该技能': 'Vision input is disabled on the current model',
   '需要开启视觉输入或配置视觉审查模型后才可使用该技能': 'Enable vision input or configure a visual critic model first',
-  '技能库：查看内置专业技能或创建自己的创作规范': 'Skills library: browse built-in skills or create custom guidelines',
   '搜索并挂载技能（最多 3 个）': 'Search & attach skills (max 3)',
   '管理技能库…': 'Manage skills library…',
   '为下一条消息挂载专业技能（最多 3 个）': 'Attach skills for next message (max 3)',

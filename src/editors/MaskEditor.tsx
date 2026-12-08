@@ -207,9 +207,6 @@ export function MaskPanel() {
     <div className="panel edit-panel" data-ui>
       <div className="edit-head">
         <div className="edit-title">{custom ? t(workflow?.name ?? '工作流') : editing.kind === 'inpaint' ? t('局部重绘') : t('消除')}</div>
-        <div className="edit-hint">
-          {custom ? t('涂抹要处理的区域') : editing.kind === 'inpaint' ? t('涂抹要重画的区域，再描述想画的内容') : t('涂抹想去掉的物体，会用周围背景自然补全')}
-        </div>
       </div>
       <div className="edit-tools">
         <div className="seg">
