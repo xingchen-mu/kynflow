@@ -930,7 +930,7 @@ export function AgentPanel() {
         <Extensions />
       ) : (
         <>
-          <Todos todos={todos} />
+          {!(taskGraph && taskGraph.tasks.length > 0) && <Todos todos={todos} />}
           {projectId && <TaskAcceptance key={`${projectId}/${sessionId}`} graph={taskGraph} projectId={projectId} sessionId={sessionId} running={running} changed={(graph) => { if (useAgent.getState().sessionId === sessionId && useAgent.getState().projectId === projectId) useAgent.setState({ taskGraph: graph }); }} />}
 
       <div

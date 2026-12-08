@@ -130,7 +130,7 @@ test('an empty board and "15 秒雨夜短剧": the plan lands in the panel first
   ];
   const { hub, emitted } = await hubWith(tasks, [
     fauxAssistantMessage(fauxToolCall('update_todos', { todos: steps })),
-    fauxAssistantMessage([fauxToolCall('read_guide', { name: 'short_drama' }), fauxToolCall('ask_user', { question: '雨夜的光比选哪种？', options: [{ label: '霓虹冷光' }, { label: '路灯暖光' }] })]),
+    fauxAssistantMessage([fauxToolCall('read_skill', { id: 'short_drama' }), fauxToolCall('ask_user', { question: '雨夜的光比选哪种？', options: [{ label: '霓虹冷光' }, { label: '路灯暖光' }] })]),
     fauxAssistantMessage('先定下光比，再写镜头。'),
   ]);
   await hub.send(board.id, { text: '做一个 15 秒雨夜短剧' });
@@ -140,7 +140,7 @@ test('an empty board and "15 秒雨夜短剧": the plan lands in the panel first
   assert.deepEqual(
     toolRows(view).map((e) => e.kind === 'tool' && [e.tool, e.status]),
     [
-      ['read_guide', 'done'],
+      ['read_skill', 'done'],
       ['ask_user', 'waiting'],
     ],
     'planning and asking, not generating',

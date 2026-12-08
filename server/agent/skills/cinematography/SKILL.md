@@ -1,7 +1,8 @@
 ---
 name: 镜头语言与机位
 description: 根据叙事信息选择景别、视角、透视、景深与反打机位；适用于短片、短剧、广告分镜的画面设计。
-tools: read_guide, visual_critic
+tools: read_skill, visual_critic
+triggers: 景别, 机位, 镜头语言, 反打, 透视, 景深, 特写, 近景, 中景, 全景, 摄影机位
 ---
 # 镜头语言与机位
 
@@ -19,7 +20,7 @@ tools: read_guide, visual_critic
 近距离广角观感会夸张近大远小；拉远机位再取近景会改变空间观感。仅在提示词写焦段不能保证透视，需把相机距离、可见空间和人物比例写清。景深不能模糊掉必须阅读的标签或对白人物。
 
 ## 执行、输出与审查
-输出镜头说明：作用、景别、机位高度/方向、透视观感、清晰区域、必要地标、与前后镜的关系。短剧复杂镜头用 read_guide 读 short_drama 的 shots 和 keyframes，并沿用已有资产基准。
+输出镜头说明：作用、景别、机位高度/方向、透视观感、清晰区域、必要地标、与前后镜的关系。短剧复杂镜头用 read_skill 读 short_drama 的 shots 和 keyframes，并沿用已有资产基准。
 
 用 visual_critic 的 composition 检查信息可读与裁切，spatial 检查视线/遮挡，style 检查需要保留的摄影风格。身份用 identity 与真实参考，视频承接用 temporal，不能从静态图判定运动自然。
 

@@ -1,7 +1,8 @@
 ---
 name: 影视运镜
 description: 视频的固定、推拉、摇移、跟拍与环绕设计；根据揭示信息、主体动作和生成稳定性选择路径并验证起止状态。
-tools: read_guide, view_video_frames, visual_critic
+tools: read_skill, view_video_frames, visual_critic
+triggers: 运镜, 推拉, 摇移, 横移, 跟拍, 环绕, 推镜头, 拉镜头, 机位运动, 相机路径
 ---
 # 影视运镜
 
@@ -22,7 +23,7 @@ tools: read_guide, view_video_frames, visual_critic
 ## 执行与输出
 输出「起始构图 → 相机路径/方向/速度 → 主体动作 → 结束构图 → 必须保持的身份/几何」。若动作为开盖、转身、递物，写清先后及能否在可用时长内完成。复杂主体动作与大幅环绕同时失败时优先拆解或简化，不默认加更多运镜词。
 
-H3 用 read_guide 读 short_drama 的 video，其他模型查实际工作流。首帧无法表达结束状态、能力不支持尾帧控制时，说明限制，不假装文字等同于已传尾帧。
+H3 用 read_skill 读 short_drama 的 video，其他模型查实际工作流。首帧无法表达结束状态、能力不支持尾帧控制时，说明限制，不假装文字等同于已传尾帧。
 
 ## 验收与修复
 visual_critic 用 temporal 检查抽样中的起止与漂移，identity 对照真实参考。view_video_frames 在动作转折、遮挡和镜头末尾附近增加样本；仍不能证明全片无抖动或闪烁。

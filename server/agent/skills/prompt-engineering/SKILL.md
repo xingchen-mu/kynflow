@@ -1,7 +1,8 @@
 ---
 name: 视觉提示词设计
 description: 为图片、参考图编辑和视频编写或修复提示词；根据所选模型与失败维度调整。
-tools: read_guide, list_workflows, search_experiences
+tools: read_skill, list_workflows, search_experiences
+triggers: 提示词, 改写提示词, prompt, Qwen编辑, 参考图编辑, 文生图提示词, 修复提示词
 ---
 # 视觉提示词设计
 
@@ -10,7 +11,7 @@ tools: read_guide, list_workflows, search_experiences
 
 | 任务 | 写法与读取入口 |
 | --- | --- |
-| Qwen 文生图 | 用 read_guide 读 qwen_image 的 overview 与 t2i；描述已存在的可见画面 |
+| Qwen 文生图 | 用 read_skill 读 qwen_image 的 overview 与 t2i；描述已存在的可见画面 |
 | Qwen 参考图编辑 | 读 qwen_image 的 i2i；逐张说明用途，明确保留项、变化项与位置 |
 | H3 首帧视频 | 读 short_drama 的 video；按当前手册组织首帧引用、画面动作、环境声和音乐字段 |
 | 其他已安装模型 | 依据实际工作流说明；不能直接套用 Qwen 篇幅或 H3 标记 |

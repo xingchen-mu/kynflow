@@ -19,6 +19,15 @@ export interface AgentConfig {
   reasoning: boolean;
   /** Finds memory by meaning; unset means keyword search only. */
   embedding?: { model: string; baseUrl?: string; apiKey?: string };
+  /** Optional auxiliary model used for visual critique and condensing. */
+  aux?: { model: string; baseUrl?: string; apiKey?: string; vision: boolean };
+}
+
+export function parseEnvBool(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined) return fallback;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return fallback;
+  return normalized !== '0' && normalized !== 'false';
 }
 
 /** Context lengths a custom endpoint may declare: the instructions and tools alone take about 8k tokens. */
@@ -55,6 +64,7 @@ export class SettingsStore {
   value: Settings = { comfyUrl: config.comfyUrl };
   private agentApiKey?: string;
   private agentEmbeddingApiKey?: string;
+  private agentAuxApiKey?: string;
   private hfToken?: string;
 
   async init() {
@@ -68,14 +78,19 @@ export class SettingsStore {
       if (typeof saved.agentThinking === 'string' && saved.agentThinking.trim()) this.value.agentThinking = saved.agentThinking.trim();
       if (isContextWindow(saved.agentContextWindow)) this.value.agentContextWindow = saved.agentContextWindow;
       if (typeof saved.agentReasoning === 'boolean') this.value.agentReasoning = saved.agentReasoning;
+      if (typeof saved.agentVision === 'boolean') this.value.agentVision = saved.agentVision;
       if (APPROVAL_MODES.includes(saved.agentApprovalMode as ApprovalMode)) this.value.agentApprovalMode = saved.agentApprovalMode;
       if (typeof saved.agentEmbeddingModel === 'string' && saved.agentEmbeddingModel.trim()) this.value.agentEmbeddingModel = saved.agentEmbeddingModel.trim();
       if (typeof saved.agentEmbeddingBaseUrl === 'string' && saved.agentEmbeddingBaseUrl.trim()) this.value.agentEmbeddingBaseUrl = saved.agentEmbeddingBaseUrl.trim();
+      if (typeof saved.agentAuxModel === 'string' && saved.agentAuxModel.trim()) this.value.agentAuxModel = saved.agentAuxModel.trim();
+      if (typeof saved.agentAuxBaseUrl === 'string' && saved.agentAuxBaseUrl.trim()) this.value.agentAuxBaseUrl = saved.agentAuxBaseUrl.trim();
+      if (typeof saved.agentAuxVision === 'boolean') this.value.agentAuxVision = saved.agentAuxVision;
       if (isModelSource(saved.modelSource)) this.value.modelSource = saved.modelSource;
       if (typeof saved.modelEndpoint === 'string' && saved.modelEndpoint.trim()) this.value.modelEndpoint = saved.modelEndpoint.trim();
-      const raw = saved as Partial<Settings> & { agentApiKey?: unknown; agentEmbeddingApiKey?: unknown; hfToken?: unknown };
+      const raw = saved as Partial<Settings> & { agentApiKey?: unknown; agentEmbeddingApiKey?: unknown; agentAuxApiKey?: unknown; hfToken?: unknown };
       if (typeof raw.agentApiKey === 'string' && raw.agentApiKey.trim()) this.agentApiKey = raw.agentApiKey.trim();
       if (typeof raw.agentEmbeddingApiKey === 'string' && raw.agentEmbeddingApiKey.trim()) this.agentEmbeddingApiKey = raw.agentEmbeddingApiKey.trim();
+      if (typeof raw.agentAuxApiKey === 'string' && raw.agentAuxApiKey.trim()) this.agentAuxApiKey = raw.agentAuxApiKey.trim();
       if (typeof raw.hfToken === 'string' && raw.hfToken.trim()) this.hfToken = raw.hfToken.trim();
     } catch {
       /* defaults */
@@ -87,8 +102,12 @@ export class SettingsStore {
     const envWindow = envContextWindow();
     if (this.value.agentContextWindow === undefined && envWindow) this.value.agentContextWindow = envWindow;
     if (this.value.agentReasoning === undefined && process.env.AGENT_REASONING !== undefined) this.value.agentReasoning = process.env.AGENT_REASONING === '1';
+    if (this.value.agentVision === undefined && process.env.AGENT_VISION !== undefined) this.value.agentVision = parseEnvBool(process.env.AGENT_VISION, true);
     if (!this.value.agentEmbeddingModel && process.env.AGENT_EMBEDDING_MODEL?.trim()) this.value.agentEmbeddingModel = process.env.AGENT_EMBEDDING_MODEL.trim();
     if (!this.value.agentEmbeddingBaseUrl && process.env.AGENT_EMBEDDING_BASE_URL?.trim()) this.value.agentEmbeddingBaseUrl = process.env.AGENT_EMBEDDING_BASE_URL.trim();
+    if (!this.value.agentAuxModel && process.env.AGENT_AUX_MODEL?.trim()) this.value.agentAuxModel = process.env.AGENT_AUX_MODEL.trim();
+    if (!this.value.agentAuxBaseUrl && process.env.AGENT_AUX_BASE_URL?.trim()) this.value.agentAuxBaseUrl = process.env.AGENT_AUX_BASE_URL.trim();
+    if (this.value.agentAuxVision === undefined && process.env.AGENT_AUX_VISION !== undefined) this.value.agentAuxVision = parseEnvBool(process.env.AGENT_AUX_VISION, true);
     if (this.value.language) setServerLang(this.value.language);
     this.updateAgentKeyStatus();
     this.updateHfTokenStatus();
@@ -139,6 +158,7 @@ export class SettingsStore {
     const model = this.value.agentModel?.trim() || process.env.AGENT_MODEL?.trim() || 'deepseek/deepseek-flash';
     const baseUrl = this.value.agentBaseUrl?.trim() || process.env.AGENT_BASE_URL?.trim() || undefined;
     const apiKey = this.agentApiKey || process.env.AGENT_API_KEY?.trim() || undefined;
+    const vision = this.value.agentVision ?? parseEnvBool(process.env.AGENT_VISION, true);
     const thinking = this.value.agentThinking?.trim() || process.env.AGENT_THINKING?.trim() || 'low';
     const approvalMode = this.value.agentApprovalMode ?? 'risky';
     const contextWindow = this.value.agentContextWindow ?? envContextWindow();
@@ -155,8 +175,32 @@ export class SettingsStore {
           ...(resolvedEmbeddingKey ? { apiKey: resolvedEmbeddingKey } : {}),
         }
       : undefined;
-    // Every model the app targets takes images, so there is no switch for it.
-    return { model, baseUrl, apiKey, vision: true, thinking, approvalMode, contextWindow, reasoning, ...(embedding ? { embedding } : {}) };
+    const auxModel = this.value.agentAuxModel?.trim() || process.env.AGENT_AUX_MODEL?.trim() || undefined;
+    const auxBaseUrl = this.value.agentAuxBaseUrl?.trim() || process.env.AGENT_AUX_BASE_URL?.trim() || undefined;
+    const auxApiKey = this.agentAuxApiKey || process.env.AGENT_AUX_API_KEY?.trim() || undefined;
+    const auxVision = this.value.agentAuxVision ?? parseEnvBool(process.env.AGENT_AUX_VISION, true);
+    const resolvedAuxKey =
+      auxApiKey ?? (baseUrl !== undefined && (!auxBaseUrl || sameOrigin(auxBaseUrl, baseUrl)) ? apiKey : undefined);
+    const aux = auxModel
+      ? {
+          model: auxModel,
+          ...(auxBaseUrl || baseUrl ? { baseUrl: auxBaseUrl ?? baseUrl } : {}),
+          ...(resolvedAuxKey ? { apiKey: resolvedAuxKey } : {}),
+          vision: auxVision,
+        }
+      : undefined;
+    return {
+      model,
+      baseUrl,
+      apiKey,
+      vision,
+      thinking,
+      approvalMode,
+      contextWindow,
+      reasoning,
+      ...(embedding ? { embedding } : {}),
+      ...(aux ? { aux } : {}),
+    };
   }
 
   async saveAgentConfig(patch: {
@@ -167,6 +211,7 @@ export class SettingsStore {
     /** null: back to the default. */
     contextWindow?: number | null;
     reasoning?: boolean;
+    vision?: boolean;
     apiKey?: string;
     clearApiKey?: boolean;
     /** Empty clears it: search falls back to keywords. */
@@ -174,6 +219,12 @@ export class SettingsStore {
     embeddingBaseUrl?: string;
     embeddingApiKey?: string;
     clearEmbeddingApiKey?: boolean;
+    /** Empty clears it: critique and condensing use the main model. */
+    auxModel?: string;
+    auxBaseUrl?: string;
+    auxApiKey?: string;
+    clearAuxApiKey?: boolean;
+    auxVision?: boolean;
   }) {
     if (patch.model !== undefined) {
       const model = patch.model.trim();
@@ -194,6 +245,7 @@ export class SettingsStore {
     if (patch.contextWindow === null) delete this.value.agentContextWindow;
     else if (patch.contextWindow !== undefined) this.value.agentContextWindow = patch.contextWindow;
     if (patch.reasoning !== undefined) this.value.agentReasoning = patch.reasoning;
+    if (patch.vision !== undefined) this.value.agentVision = patch.vision;
     if (patch.embeddingModel !== undefined) {
       const model = patch.embeddingModel.trim();
       if (model) this.value.agentEmbeddingModel = model;
@@ -204,10 +256,23 @@ export class SettingsStore {
       if (baseUrl) this.value.agentEmbeddingBaseUrl = baseUrl;
       else delete this.value.agentEmbeddingBaseUrl;
     }
+    if (patch.auxModel !== undefined) {
+      const model = patch.auxModel.trim();
+      if (model) this.value.agentAuxModel = model;
+      else delete this.value.agentAuxModel;
+    }
+    if (patch.auxBaseUrl !== undefined) {
+      const baseUrl = patch.auxBaseUrl.trim();
+      if (baseUrl) this.value.agentAuxBaseUrl = baseUrl;
+      else delete this.value.agentAuxBaseUrl;
+    }
+    if (patch.auxVision !== undefined) this.value.agentAuxVision = patch.auxVision;
     if (patch.clearApiKey) this.agentApiKey = undefined;
     if (patch.apiKey?.trim()) this.agentApiKey = patch.apiKey.trim();
     if (patch.clearEmbeddingApiKey) this.agentEmbeddingApiKey = undefined;
     if (patch.embeddingApiKey?.trim()) this.agentEmbeddingApiKey = patch.embeddingApiKey.trim();
+    if (patch.clearAuxApiKey) this.agentAuxApiKey = undefined;
+    if (patch.auxApiKey?.trim()) this.agentAuxApiKey = patch.auxApiKey.trim();
     this.updateAgentKeyStatus();
     await this.persist();
     return this.value;
@@ -216,14 +281,16 @@ export class SettingsStore {
   private updateAgentKeyStatus() {
     this.value.agentApiKeyConfigured = Boolean(this.agentApiKey || process.env.AGENT_API_KEY?.trim());
     this.value.agentEmbeddingApiKeyConfigured = Boolean(this.agentEmbeddingApiKey || process.env.AGENT_EMBEDDING_API_KEY?.trim());
+    this.value.agentAuxApiKeyConfigured = Boolean(this.agentAuxApiKey || process.env.AGENT_AUX_API_KEY?.trim());
   }
 
   private async persist() {
     await writeJson(this.file, () => {
-      const saved: Partial<Settings> & { agentApiKey?: string; agentEmbeddingApiKey?: string; hfToken?: string } = {
+      const saved: Partial<Settings> & { agentApiKey?: string; agentEmbeddingApiKey?: string; agentAuxApiKey?: string; hfToken?: string } = {
         ...this.value,
         ...(this.agentApiKey ? { agentApiKey: this.agentApiKey } : {}),
         ...(this.agentEmbeddingApiKey ? { agentEmbeddingApiKey: this.agentEmbeddingApiKey } : {}),
+        ...(this.agentAuxApiKey ? { agentAuxApiKey: this.agentAuxApiKey } : {}),
         ...(this.hfToken ? { hfToken: this.hfToken } : {}),
       };
       // Follow the host's current port after a restart, unless the user chose another executor.

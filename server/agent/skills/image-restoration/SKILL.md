@@ -2,6 +2,7 @@
 name: 图像修复
 description: 老照片修复、去瑕疵、局部重绘、背景处理和放大；优先保留原图身份与细节。
 tools: view_images, list_workflows, run_workflow, visual_critic
+triggers: 老照片, 划痕, 修复, 去瑕疵, 局部修复, 上色, 破损, 去水印, 清晰度放大, 局部重绘
 ---
 # 图像修复
 

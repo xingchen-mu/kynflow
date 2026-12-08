@@ -7,14 +7,21 @@ import { writeJson } from './write.ts';
 import { createHash } from 'node:crypto';
 import type { AgentTask, AgentTraceFeedback, CanvasItem } from '../../shared/types.ts';
 import { redactTraceText } from './trace/redact.ts';
+import { cosine, type Embedder } from './embeddings.ts';
+import { bm25Rank, tokenize } from './retrieval.ts';
 
 export type ExperienceInput = Pick<AgentExperience, 'task' | 'workflowId' | 'failure' | 'strategy' | 'outcome' | 'itemIds'>;
-const words = (text: string) => new Set(text.toLowerCase().match(/[a-z0-9_-]+|[\p{Script=Han}]/gu) ?? []);
 
 /** Bounded procedural memory, separate from user preferences and fictional world facts. */
 export class ExperienceStore {
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(private directory: string) {}
+  private vectorCache?: { model: string; vectors: Map<string, { hash: string; vector: number[] }> };
+  constructor(private directory: string, private embedder?: Embedder) {}
+
+  setEmbedder(embedder?: Embedder) {
+    this.embedder = embedder;
+    this.vectorCache = undefined;
+  }
 
   async list(): Promise<AgentExperience[]> {
     await this.queue;
@@ -104,13 +111,80 @@ export class ExperienceStore {
     });
   }
 
+  private async entryVectors(entries: AgentExperience[]): Promise<Map<string, number[]> | undefined> {
+    const embedder = this.embedder;
+    if (!embedder || !entries.length) return undefined;
+    if (!this.vectorCache || this.vectorCache.model !== embedder.model) {
+      this.vectorCache = { model: embedder.model, vectors: new Map() };
+    }
+    const cache = this.vectorCache.vectors;
+    const missing: { id: string; text: string; hash: string }[] = [];
+    for (const entry of entries) {
+      const text = `${entry.task} ${entry.strategy} ${entry.failure ?? ''}`.trim();
+      const hash = createHash('sha256').update(text).digest('hex').slice(0, 16);
+      if (cache.get(entry.id)?.hash !== hash) missing.push({ id: entry.id, text, hash });
+    }
+    if (missing.length) {
+      const vectors = await embedder.embed(missing.map((m) => m.text));
+      missing.forEach((m, i) => {
+        if (vectors[i]) cache.set(m.id, { hash: m.hash, vector: vectors[i] });
+      });
+    }
+    const out = new Map<string, number[]>();
+    for (const entry of entries) {
+      const cached = cache.get(entry.id);
+      if (cached) out.set(entry.id, cached.vector);
+    }
+    return out;
+  }
+
   async search(query: string, limit = 5, scope?: { model?: string; workflowVersion?: string }): Promise<AgentExperience[]> {
-    const terms = words(query.slice(0, 2000));
-    if (!terms.size) return [];
-    return (await this.list()).filter((entry) => (!scope?.model || !entry.provenance?.model || entry.provenance.model === scope.model) && (!scope?.workflowVersion || !entry.provenance?.workflowVersion || entry.provenance.workflowVersion === scope.workflowVersion)).map((entry) => {
-      const candidate = words(`${entry.task} ${entry.strategy} ${entry.failure ?? ''}`);
-      const overlap = [...terms].filter((w) => candidate.has(w)).length;
-      return { entry, score: overlap / Math.sqrt(terms.size * candidate.size || 1) * (entry.confirmation === 'user' ? 1.4 : 1) };
-    }).filter((e) => e.score > 0).sort((a, b) => b.score - a.score || b.entry.at - a.entry.at).slice(0, Math.min(10, Math.max(1, limit))).map((e) => e.entry);
+    const trimmed = query.trim().slice(0, 2000);
+    if (!trimmed) return [];
+    const scoped = (await this.list()).filter(
+      (entry) =>
+        (!scope?.model || !entry.provenance?.model || entry.provenance.model === scope.model) &&
+        (!scope?.workflowVersion || !entry.provenance?.workflowVersion || entry.provenance.workflowVersion === scope.workflowVersion),
+    );
+    if (!scoped.length) return [];
+
+    const lexical = bm25Rank(
+      tokenize(trimmed),
+      scoped.map((entry) => ({
+        id: entry.id,
+        fields: [
+          { tokens: tokenize(entry.task), weight: 2.0 },
+          { tokens: tokenize(entry.strategy), weight: 1.2 },
+          { tokens: tokenize(entry.failure ?? ''), weight: 1.5 },
+          { tokens: tokenize(entry.workflowId ?? ''), weight: 1.0 },
+        ],
+      })),
+    );
+
+    let queryVector: number[] | undefined;
+    let docVectors: Map<string, number[]> | undefined;
+    if (this.embedder) {
+      try {
+        [docVectors, [queryVector]] = await Promise.all([
+          this.entryVectors(scoped),
+          this.embedder.embed([trimmed]),
+        ]);
+      } catch (err) {
+        console.warn('agent: experience embedding retrieval failed, falling back to lexical:', (err as Error).message);
+      }
+    }
+
+    return scoped
+      .map((entry) => {
+        const lexScore = lexical.get(entry.id)?.score ?? 0;
+        const docVec = docVectors?.get(entry.id);
+        const sim = queryVector && docVec ? cosine(queryVector, docVec) : 0;
+        const rawScore = lexScore + (sim >= 0.35 ? sim * 4 : 0);
+        return { entry, score: rawScore * (entry.confirmation === 'user' ? 1.4 : 1) };
+      })
+      .filter((e) => e.score > 0)
+      .sort((a, b) => b.score - a.score || b.entry.at - a.entry.at)
+      .slice(0, Math.min(10, Math.max(1, limit)))
+      .map((e) => e.entry);
   }
 }

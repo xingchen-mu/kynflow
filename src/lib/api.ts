@@ -44,10 +44,16 @@ export type AgentSettingsPatch = {
   /** null: back to the default. */
   agentContextWindow?: number | null;
   agentReasoning?: boolean;
+  agentVision?: boolean;
   agentEmbeddingModel?: string;
   agentEmbeddingBaseUrl?: string;
   agentEmbeddingApiKey?: string;
   clearAgentEmbeddingApiKey?: boolean;
+  agentAuxModel?: string;
+  agentAuxBaseUrl?: string;
+  agentAuxApiKey?: string;
+  clearAgentAuxApiKey?: boolean;
+  agentAuxVision?: boolean;
 };
 export type ModelSettingsPatch = {
   modelSource?: ModelSource;

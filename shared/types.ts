@@ -387,8 +387,18 @@ export interface Settings {
   agentContextWindow?: number;
   /** For an OpenAI-compatible endpoint: the model reasons, so agentThinking is sent to it. */
   agentReasoning?: boolean;
+  /** Whether the main model accepts image inputs; unset defaults to true. */
+  agentVision?: boolean;
   /** What the assistant asks the user before doing (see ApprovalMode). */
   agentApprovalMode?: ApprovalMode;
+  /** Optional auxiliary model used for condensing and independent visual critique. */
+  agentAuxModel?: string;
+  /** Auxiliary endpoint when it differs from agentBaseUrl. */
+  agentAuxBaseUrl?: string;
+  /** Dedicated auxiliary API key is saved. The key itself is never returned. */
+  agentAuxApiKeyConfigured?: boolean;
+  /** Whether the auxiliary model accepts image inputs; unset defaults to true. */
+  agentAuxVision?: boolean;
   /** OpenAI-compatible embeddings model used to find memory by meaning; empty means keywords only. */
   agentEmbeddingModel?: string;
   /** Embeddings endpoint when it differs from agentBaseUrl. */
@@ -789,6 +799,10 @@ export interface AgentStatus {
   model: string;
   /** The model can look at images. */
   vision: boolean;
+  /** Optional auxiliary model for critique and context condensing. */
+  auxModel?: string;
+  /** Independent visual critique is available (via auxModel or main model). */
+  canCritique?: boolean;
   reason?: string;
 }
 
@@ -956,6 +970,7 @@ export interface AgentSkillInfo {
   version?: string;
   name: string;
   description: string;
+  triggers?: string[];
   source: 'builtin' | 'user';
   tools: string[];
 }

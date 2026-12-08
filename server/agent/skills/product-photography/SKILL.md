@@ -2,6 +2,7 @@
 name: 商业产品摄影
 description: 香水、珠宝、化妆品、食品、数码、皮革产品的商业摄影与电商主图；按材质选择布光，保留外观、标签与文案空间。
 tools: view_images, list_workflows, run_workflow, visual_critic
+triggers: 产品摄影, 电商主图, 主视觉, 白底主图, 香水, 手表, 粉底液, 护肤品, 汉堡, 食品广告, 包装标签, 产品换场景
 ---
 # 商业产品摄影
 

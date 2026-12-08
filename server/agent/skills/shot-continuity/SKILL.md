@@ -2,6 +2,7 @@
 name: 镜头连续性与状态链
 description: 多镜头人物左右、视线、持物、动作、光线和持续状态的承接；诊断越轴、跳手、道具消失与前后镜断裂。
 tools: view_images, view_video_frames, visual_critic
+triggers: 连续性, 越轴, 跳手, 交接, 持物, 道具消失, 前后镜, 相邻两镜, 相邻镜头, 状态链, 动作承接
 ---
 # 镜头连续性与状态链
 

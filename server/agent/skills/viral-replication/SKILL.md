@@ -1,12 +1,13 @@
 ---
 name: 参考视频拆解与复刻
 description: 分析参考视频的节奏、镜头和视觉结构，并为用户素材设计可执行的复刻方案。
-tools: read_guide, view_video_frames, write_note, visual_critic
+tools: read_skill, view_video_frames, write_note, visual_critic
+triggers: 爆款复刻, 复刻, 拆解视频, 参考视频, 参考广告, 拆解, 逐秒拆解, 对标视频, 画面节奏
 ---
 # 参考视频拆解与复刻
 
 ## 输入与观察边界
-输入可访问的视频节点、用户自己的素材、保留/替换项、交付阶段。用 read_guide 读取 viral_replication 的 overview 与 analyze；用 view_video_frames 抽帧，出现切点、动作或标签时加采样。没有可读视频时先请用户提供素材，不能根据标题编造逐秒拆解。
+输入可访问的视频节点、用户自己的素材、保留/替换项、交付阶段。用 read_skill 读取 viral_replication 的 overview 与 analyze；用 view_video_frames 抽帧，出现切点、动作或标签时加采样。没有可读视频时先请用户提供素材，不能根据标题编造逐秒拆解。
 
 ## 从结构到改编的决策
 | 参考特点 | 提取的结构 | 改编注意 |

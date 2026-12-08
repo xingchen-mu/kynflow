@@ -40,7 +40,7 @@ export function visualCriterionPass(task: AgentTask, criterion: AgentAcceptanceC
 /** Pure validation and transition logic: rejected updates never mutate the saved graph. */
 export function changeTaskGraph(current: AgentTaskGraph, action: TaskGraphAction, items: CanvasItem[], legacyVisualAcceptance = false, validation?: AgentValidationResult[]): AgentTaskGraph {
   check(action && ['plan', 'start', 'retry', 'fail', 'outputs', 'complete'].includes(action.action), '未知任务图操作');
-  check(action.revision === current.revision, '任务图已更新，请先用 read_task_graph 读取最新 revision');
+  check(action.revision === current.revision, '任务图已更新，请先用 update_task_graph（action: "read"）读取最新 revision');
   const graph = structuredClone(current);
   const knownItems = new Map(items.map((i) => [i.id, i]));
   if (action.action === 'plan') {

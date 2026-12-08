@@ -20,8 +20,12 @@ interface SavedAgentSnapshot {
   baseUrl: string;
   contextWindow: string;
   reasoning: boolean;
+  vision: boolean;
   embeddingModel: string;
   embeddingBaseUrl: string;
+  auxModel: string;
+  auxBaseUrl: string;
+  auxVision: boolean;
 }
 
 const EMPTY_AGENT: SavedAgentSnapshot = {
@@ -29,8 +33,12 @@ const EMPTY_AGENT: SavedAgentSnapshot = {
   baseUrl: '',
   contextWindow: '',
   reasoning: false,
+  vision: true,
   embeddingModel: '',
   embeddingBaseUrl: '',
+  auxModel: '',
+  auxBaseUrl: '',
+  auxVision: true,
 };
 
 export function SettingsModal() {
@@ -44,11 +52,18 @@ export function SettingsModal() {
   const [agentKeyConfigured, setAgentKeyConfigured] = useState(false);
   const [agentContextWindow, setAgentContextWindow] = useState('');
   const [agentReasoning, setAgentReasoning] = useState(false);
+  const [agentVision, setAgentVision] = useState(true);
   const [agentEmbeddingModel, setAgentEmbeddingModel] = useState('');
   const [agentEmbeddingBaseUrl, setAgentEmbeddingBaseUrl] = useState('');
   const [agentEmbeddingApiKey, setAgentEmbeddingApiKey] = useState('');
   const [agentEmbeddingKeyConfigured, setAgentEmbeddingKeyConfigured] = useState(false);
   const [embeddingOpen, setEmbeddingOpen] = useState(false);
+  const [agentAuxModel, setAgentAuxModel] = useState('');
+  const [agentAuxBaseUrl, setAgentAuxBaseUrl] = useState('');
+  const [agentAuxApiKey, setAgentAuxApiKey] = useState('');
+  const [agentAuxKeyConfigured, setAgentAuxKeyConfigured] = useState(false);
+  const [agentAuxVision, setAgentAuxVision] = useState(true);
+  const [auxOpen, setAuxOpen] = useState(false);
   const savedAgentRef = useRef<SavedAgentSnapshot>(EMPTY_AGENT);
   const savingAgentRef = useRef(false);
   const [busy, setBusy] = useState<'test' | 'save' | 'license' | 'agent' | 'models' | null>(null);
@@ -63,18 +78,28 @@ export function SettingsModal() {
     const baseUrl = s.agentBaseUrl ?? '';
     const contextWindow = s.agentContextWindow ? String(s.agentContextWindow) : '';
     const reasoning = Boolean(s.agentReasoning);
+    const vision = s.agentVision !== false;
     const embeddingModel = s.agentEmbeddingModel ?? '';
     const embeddingBaseUrl = s.agentEmbeddingBaseUrl ?? '';
+    const auxModel = s.agentAuxModel ?? '';
+    const auxBaseUrl = s.agentAuxBaseUrl ?? '';
+    const auxVision = s.agentAuxVision !== false;
     setAgentModel(model);
     setAgentBaseUrl(baseUrl);
     setAgentKeyConfigured(Boolean(s.agentApiKeyConfigured));
     setAgentContextWindow(contextWindow);
     setAgentReasoning(reasoning);
+    setAgentVision(vision);
     setAgentEmbeddingModel(embeddingModel);
     setAgentEmbeddingBaseUrl(embeddingBaseUrl);
     setAgentEmbeddingKeyConfigured(Boolean(s.agentEmbeddingApiKeyConfigured));
+    setAgentAuxModel(auxModel);
+    setAgentAuxBaseUrl(auxBaseUrl);
+    setAgentAuxKeyConfigured(Boolean(s.agentAuxApiKeyConfigured));
+    setAgentAuxVision(auxVision);
     if (embeddingModel || embeddingBaseUrl || s.agentEmbeddingApiKeyConfigured) setEmbeddingOpen(true);
-    savedAgentRef.current = { model, baseUrl, contextWindow, reasoning, embeddingModel, embeddingBaseUrl };
+    if (auxModel || auxBaseUrl || s.agentAuxApiKeyConfigured || s.agentAuxVision === false) setAuxOpen(true);
+    savedAgentRef.current = { model, baseUrl, contextWindow, reasoning, vision, embeddingModel, embeddingBaseUrl, auxModel, auxBaseUrl, auxVision };
   };
 
   useEffect(() => {
@@ -172,8 +197,12 @@ export function SettingsModal() {
     setAgentBaseUrl(snap.baseUrl);
     setAgentContextWindow(snap.contextWindow);
     setAgentReasoning(snap.reasoning);
+    setAgentVision(snap.vision);
     setAgentEmbeddingModel(snap.embeddingModel);
     setAgentEmbeddingBaseUrl(snap.embeddingBaseUrl);
+    setAgentAuxModel(snap.auxModel);
+    setAgentAuxBaseUrl(snap.auxBaseUrl);
+    setAgentAuxVision(snap.auxVision);
   };
   const blurOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
@@ -189,6 +218,7 @@ export function SettingsModal() {
       showAgent(r.settings);
       if (patch.agentApiKey !== undefined || patch.clearAgentApiKey) setAgentApiKey('');
       if (patch.agentEmbeddingApiKey !== undefined || patch.clearAgentEmbeddingApiKey) setAgentEmbeddingApiKey('');
+      if (patch.agentAuxApiKey !== undefined || patch.clearAgentAuxApiKey) setAgentAuxApiKey('');
       void refreshAgent();
     } catch (err) {
       restoreAgent();
@@ -248,6 +278,15 @@ export function SettingsModal() {
     setAgentReasoning(on);
     void saveAgent({ agentReasoning: on });
   };
+  const switchVision = (on: boolean) => {
+    if (savingAgentRef.current) return;
+    if (on === savedAgentRef.current.vision) {
+      setAgentVision(on);
+      return;
+    }
+    setAgentVision(on);
+    void saveAgent({ agentVision: on });
+  };
   const commitEmbeddingModel = () => {
     const next = agentEmbeddingModel.trim();
     setAgentEmbeddingModel(next);
@@ -264,6 +303,32 @@ export function SettingsModal() {
     const next = agentEmbeddingApiKey.trim();
     if (!next) return;
     void saveAgent({ agentEmbeddingApiKey: next });
+  };
+  const commitAuxModel = () => {
+    const next = agentAuxModel.trim();
+    setAgentAuxModel(next);
+    if (next === savedAgentRef.current.auxModel) return;
+    void saveAgent({ agentAuxModel: next });
+  };
+  const commitAuxBase = () => {
+    const next = agentAuxBaseUrl.trim();
+    setAgentAuxBaseUrl(next);
+    if (next === savedAgentRef.current.auxBaseUrl) return;
+    void saveAgent({ agentAuxBaseUrl: next });
+  };
+  const commitAuxKey = () => {
+    const next = agentAuxApiKey.trim();
+    if (!next) return;
+    void saveAgent({ agentAuxApiKey: next });
+  };
+  const switchAuxVision = (on: boolean) => {
+    if (savingAgentRef.current) return;
+    if (on === savedAgentRef.current.auxVision) {
+      setAgentAuxVision(on);
+      return;
+    }
+    setAgentAuxVision(on);
+    void saveAgent({ agentAuxVision: on });
   };
 
   return (
@@ -396,7 +461,81 @@ export function SettingsModal() {
               <span>{t('模型支持思考等级')}</span>
             </span>
           </label>
+          <label className="cfg-row">
+            <span className="cfg-key">{t('视觉输入')}</span>
+            <span className="m-check">
+              <input
+                type="checkbox"
+                checked={agentVision}
+                disabled={busy === 'agent'}
+                onChange={(e) => switchVision(e.target.checked)}
+              />
+              <span>{t('模型支持查看图片')}</span>
+            </span>
+          </label>
         </div>
+        <details className="cfg-more" open={auxOpen} onToggle={(e) => setAuxOpen(e.currentTarget.open)}>
+          <summary>{t('辅助与审查模型（可选）')}</summary>
+          <div className="cfg">
+            <label className="cfg-row">
+              <span className="cfg-key">{t('辅助模型')}</span>
+              <input
+                className="cfg-input"
+                value={agentAuxModel}
+                placeholder={t('例如 gpt-4o-mini（留空则由主模型承担审查与摘要）')}
+                spellCheck={false}
+                disabled={busy === 'agent'}
+                onChange={(e) => setAgentAuxModel(e.target.value)}
+                onBlur={commitAuxModel}
+                onKeyDown={blurOnEnter}
+              />
+            </label>
+            <label className="cfg-row">
+              <span className="cfg-key">{t('辅助 URL')}</span>
+              <input
+                className="cfg-input"
+                value={agentAuxBaseUrl}
+                placeholder={t('留空则复用上方 Base URL')}
+                spellCheck={false}
+                disabled={busy === 'agent'}
+                onChange={(e) => setAgentAuxBaseUrl(e.target.value)}
+                onBlur={commitAuxBase}
+                onKeyDown={blurOnEnter}
+              />
+            </label>
+            <label className="cfg-row">
+              <span className="cfg-key">{t('辅助 Key')}</span>
+              <input
+                className="cfg-input"
+                type="password"
+                value={agentAuxApiKey}
+                placeholder={agentAuxKeyConfigured ? t('已配置，留空保持不变') : t('留空则同源时复用上方 API key')}
+                autoComplete="off"
+                disabled={busy === 'agent'}
+                onChange={(e) => setAgentAuxApiKey(e.target.value)}
+                onBlur={commitAuxKey}
+                onKeyDown={blurOnEnter}
+              />
+              {agentAuxKeyConfigured && (
+                <button className="cfg-clear" disabled={busy === 'agent'} onClick={() => void saveAgent({ clearAgentAuxApiKey: true })}>
+                  {t('清除')}
+                </button>
+              )}
+            </label>
+            <label className="cfg-row">
+              <span className="cfg-key">{t('视觉审查')}</span>
+              <span className="m-check">
+                <input
+                  type="checkbox"
+                  checked={agentAuxVision}
+                  disabled={busy === 'agent'}
+                  onChange={(e) => switchAuxVision(e.target.checked)}
+                />
+                <span>{t('支持独立视觉审查（纯文本主模型也能审图）')}</span>
+              </span>
+            </label>
+          </div>
+        </details>
         <details className="cfg-more" open={embeddingOpen} onToggle={(e) => setEmbeddingOpen(e.currentTarget.open)}>
           <summary>{t('语义记忆向量（可选）')}</summary>
           <div className="cfg">

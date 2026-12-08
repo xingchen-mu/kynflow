@@ -26,7 +26,7 @@ import { COMMAND_NAME, MAX_COMMANDS, MAX_COMMAND_PROMPT, builtinCommand } from '
 import { type Lang, type Vars, msg } from '../../shared/i18n.ts';
 import { config } from '../config.ts';
 import { serverLang, t } from '../i18n.ts';
-import type { SettingsStore } from '../settings.ts';
+import { parseEnvBool, type SettingsStore } from '../settings.ts';
 import { RequestError } from '../workflows/index.ts';
 import { type CanvasDeps, ResultWriter, describeItem, readBoard } from './board.ts';
 import { speedNote } from './estimate.ts';
@@ -43,7 +43,7 @@ import { harnessTools } from './harness-tools.ts';
 import { CRITIC_PROMPT, STRUCTURED_CRITIC_PROMPT, parseCritique, parseStructuredCritique } from './visual-critic.ts';
 import { ContextBuilder, contextBlock, estimateContextTokens } from './context-builder.ts';
 import { defaultValidators, validationSignature } from './verification.ts';
-import { toolMetadata, toolSignal } from './tool-policy.ts';
+import { toolSignal } from './tool-policy.ts';
 import { buildTaskContext, buildFocusedContext } from './context.ts';
 import { rankWorkflows } from './router.ts';
 import { AgentTraceStore } from './trace/store.ts';
@@ -58,6 +58,7 @@ import { ToolExecutionError, toolFailure, type ToolFailure } from './tool-errors
 export interface AgentHubOptions {
   models?: Models;
   model?: string;
+  auxModel?: string;
   compactAt?: number;
   clearAt?: number;
   /** Evaluation ablation; normal app sessions use enhanced. */
@@ -354,12 +355,18 @@ const ACTIVE = new Set(['queued', 'running']);
  * AGENT_BASE_URL: any OpenAI-compatible endpoint (豆包、百炼、Ollama、vLLM…), with AGENT_MODEL naming the model there.
  * pi-ai trims each request's max tokens to what the context window leaves, so the window has to be the server's real one.
  */
-function customProvider(baseUrl: string, modelId: string, apiKey: string | undefined, opts: { vision: boolean; reasoning: boolean; contextWindow?: number }): Provider {
+function customProvider(
+  baseUrl: string,
+  modelId: string,
+  apiKey: string | undefined,
+  opts: { vision: boolean; reasoning: boolean; contextWindow?: number },
+  providerId = 'custom',
+): Provider {
   const model: Model<'openai-completions'> = {
     id: modelId,
     name: modelId,
     api: 'openai-completions',
-    provider: 'custom',
+    provider: providerId,
     baseUrl,
     reasoning: opts.reasoning,
     input: opts.vision ? ['text', 'image'] : ['text'],
@@ -369,7 +376,7 @@ function customProvider(baseUrl: string, modelId: string, apiKey: string | undef
     maxTokens: opts.reasoning ? 32_768 : 8192,
   };
   return createProvider({
-    id: 'custom',
+    id: providerId,
     name: modelId,
     baseUrl,
     auth: {
@@ -616,6 +623,9 @@ export class AgentHub {
   private clearAt = Math.floor(COMPACT_AT / 2);
   private models: Models;
   private model?: Model<Api>;
+  private auxModel?: Model<Api>;
+  private auxVision = false;
+  private auxReady = false;
   private thinking!: ThinkingLevel;
   private vision = false;
   private approvalMode: ApprovalMode = 'risky';
@@ -627,6 +637,24 @@ export class AgentHub {
   private readonly submissions = new AgentSubmissions();
   private readonly runLimits: RunLimits;
   private readonly sessionGenerationLimit: number;
+
+  private get criticModel(): Model<Api> | undefined {
+    return this.auxModel && this.auxReady && this.auxVision ? this.auxModel : this.vision ? this.model : undefined;
+  }
+
+  private get canCritique(): boolean {
+    return Boolean(this.criticModel);
+  }
+
+  private get summaryModel(): Model<Api> | undefined {
+    return this.auxModel && this.auxReady ? this.auxModel : this.model;
+  }
+
+  private toolAllowed(tool: CanvasTool): boolean {
+    if (!tool.vision) return true;
+    if (tool.name === 'visual_critic') return this.canCritique;
+    return this.vision;
+  }
 
   constructor(
     private readonly deps: CanvasDeps,
@@ -641,11 +669,17 @@ export class AgentHub {
     if (!Number.isSafeInteger(this.sessionGenerationLimit) || this.sessionGenerationLimit < 0) throw new Error('Invalid AGENT_SESSION_MAX_GENERATIONS');
     this.settings = settings;
     this.watchFile = join(this.dir, 'watches.json');
-    this.memory = new MemoryStore(this.dir, createEmbedder(settings?.agentConfig().embedding));
+    const embedder = createEmbedder(settings?.agentConfig().embedding);
+    this.memory = new MemoryStore(this.dir, embedder);
+    this.skills.setEmbedder(embedder);
+    this.experience.setEmbedder(embedder);
     this.models = opts.models ?? builtinModels();
     const guarded = { ...deps, tasks: this.submissions.guard(deps.tasks) };
     this.resultWriter = new ResultWriter(guarded);
-    this.tools = [...canvasTools(guarded, this.resultWriter), ...(opts.profile !== 'baseline' ? harnessTools(guarded, this.skills, this.experience, opts.enhancement) : [])];
+    const baseTools = canvasTools(guarded, this.resultWriter);
+    this.tools = opts.profile !== 'baseline'
+      ? [...baseTools.filter((tool) => tool.name !== 'read_guide'), ...harnessTools(guarded, this.skills, this.experience, opts.enhancement)]
+      : baseTools;
     this.labels = new Map(this.tools.map((t) => [t.name, t]));
     this.configureModel();
     deps.tasks.on('task', (t: Task) => this.onTask(t));
@@ -657,7 +691,7 @@ export class AgentHub {
       model: this.opts.model ?? (process.env.AGENT_MODEL?.trim() || DEFAULT_MODEL),
       baseUrl: process.env.AGENT_BASE_URL?.trim() || undefined,
       apiKey: process.env.AGENT_API_KEY?.trim() || undefined,
-      vision: process.env.AGENT_VISION === '1',
+      vision: parseEnvBool(process.env.AGENT_VISION, true),
       thinking: process.env.AGENT_THINKING?.trim() || 'low',
       approvalMode: 'risky' as const,
       contextWindow: Number(process.env.AGENT_CONTEXT_WINDOW) || undefined,
@@ -669,10 +703,31 @@ export class AgentHub {
       (models as ReturnType<typeof builtinModels>).setProvider(customProvider(cfg.baseUrl, name, cfg.apiKey, cfg));
       name = `custom/${name}`;
     }
+    const auxCfg = cfg.aux ?? (this.opts.auxModel
+      ? { model: this.opts.auxModel, vision: true }
+      : process.env.AGENT_AUX_MODEL?.trim()
+        ? {
+            model: process.env.AGENT_AUX_MODEL.trim(),
+            baseUrl: process.env.AGENT_AUX_BASE_URL?.trim() || undefined,
+            apiKey: process.env.AGENT_AUX_API_KEY?.trim() || undefined,
+            vision: parseEnvBool(process.env.AGENT_AUX_VISION, true),
+          }
+        : undefined);
+    let auxName = auxCfg?.model;
+    if (auxCfg?.baseUrl && !this.opts.models) {
+      (models as ReturnType<typeof builtinModels>).setProvider(
+        customProvider(auxCfg.baseUrl, auxName!, auxCfg.apiKey, { vision: auxCfg.vision, reasoning: false }, 'custom-aux'),
+      );
+      auxName = `custom-aux/${auxName}`;
+    }
     this.models = models;
     const slash = name.indexOf('/');
     this.model = slash > 0 ? this.models.getModel(name.slice(0, slash), name.slice(slash + 1)) : undefined;
-    this.vision = Boolean(this.model?.input.includes('image'));
+    this.vision = Boolean(cfg.vision) && Boolean(this.model?.input.includes('image'));
+    const auxSlash = auxName ? auxName.indexOf('/') : -1;
+    this.auxModel = auxName && auxSlash > 0 ? this.models.getModel(auxName.slice(0, auxSlash), auxName.slice(auxSlash + 1)) : undefined;
+    this.auxVision = Boolean(auxCfg?.vision) && Boolean(this.auxModel?.input.includes('image'));
+    this.auxReady = Boolean(this.auxModel);
     this.compactAt = this.opts.compactAt ?? compactThreshold(this.model?.contextWindow);
     // Halfway there: clearing keeps most conversations from ever needing a summary.
     this.clearAt = this.opts.clearAt ?? Math.floor(this.compactAt / 2);
@@ -683,9 +738,11 @@ export class AgentHub {
 
   private setModelState() {
     const name = this.model ? `${this.model.provider}/${this.model.id}` : this.settings?.agentConfig().model ?? this.opts.model ?? (process.env.AGENT_MODEL?.trim() || DEFAULT_MODEL);
+    const auxName = this.auxModel && this.auxReady ? `${this.auxModel.provider}/${this.auxModel.id}` : undefined;
+    const auxFields = { ...(auxName ? { auxModel: auxName } : {}), canCritique: this.canCritique };
     this.state = this.model
-      ? { ready: false, model: name, vision: this.vision, issue: [msg('正在检查模型配置')] }
-      : { ready: false, model: name, vision: this.vision, issue: [msg('找不到模型 {name}：AGENT_MODEL 的格式是 provider/model，比如 {example}'), { name, example: DEFAULT_MODEL }] };
+      ? { ready: false, model: name, vision: this.vision, ...auxFields, issue: [msg('正在检查模型配置')] }
+      : { ready: false, model: name, vision: this.vision, ...auxFields, issue: [msg('找不到模型 {name}：AGENT_MODEL 的格式是 provider/model，比如 {example}'), { name, example: DEFAULT_MODEL }] };
   }
 
   async init() {
@@ -721,7 +778,10 @@ export class AgentHub {
     this.sessions.clear();
     this.live.clear();
     this.configureModel();
-    this.memory = new MemoryStore(this.dir, createEmbedder(this.settings?.agentConfig().embedding));
+    const embedder = createEmbedder(this.settings?.agentConfig().embedding);
+    this.memory = new MemoryStore(this.dir, embedder);
+    this.skills.setEmbedder(embedder);
+    this.experience.setEmbedder(embedder);
     this.memoryVersion++;
     this.setModelState();
     await this.refreshAuth();
@@ -729,16 +789,31 @@ export class AgentHub {
 
   private async refreshAuth() {
     if (!this.model) return;
+    const cfg = this.settings?.agentConfig();
     const auth = await this.models.checkAuth(this.model.provider).catch(() => undefined);
-    const keylessCustom = this.model.provider === 'custom' && !this.settings?.agentConfig().apiKey && !process.env.AGENT_API_KEY?.trim();
+    const keylessCustom = this.model.provider === 'custom' && !cfg?.apiKey && !process.env.AGENT_API_KEY?.trim();
     const env = this.model.provider === 'custom' ? 'AGENT_API_KEY' : `${this.model.provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
+    if (this.auxModel) {
+      const auxAuth = await this.models.checkAuth(this.auxModel.provider).catch(() => undefined);
+      const keylessAux = this.auxModel.provider === 'custom-aux' && !cfg?.aux?.apiKey && !process.env.AGENT_AUX_API_KEY?.trim();
+      if (!auxAuth && !keylessAux) {
+        this.auxReady = false;
+        console.warn(`agent: auxiliary model ${this.auxModel.provider}/${this.auxModel.id} has no API key; falling back to main model`);
+      } else {
+        this.auxReady = true;
+      }
+    } else {
+      this.auxReady = false;
+    }
+    const auxName = this.auxModel && this.auxReady ? `${this.auxModel.provider}/${this.auxModel.id}` : undefined;
     Object.assign(
       this.state,
       auth
         ? { ready: true, issue: undefined }
         : keylessCustom
           ? { ready: true, issue: undefined }
-        : { ready: false, issue: [msg('还没有配置 {provider} 的 API key：在项目根目录的 .env 里加一行 {env}=你的key，然后重启服务'), { provider: this.model.provider, env }] },
+          : { ready: false, issue: [msg('还没有配置 {provider} 的 API key：在项目根目录的 .env 里加一行 {env}=你的key，然后重启服务'), { provider: this.model.provider, env }] },
+      { auxModel: auxName, canCritique: this.canCritique },
     );
   }
 
@@ -1018,7 +1093,7 @@ export class AgentHub {
       this.wake(
         s,
         this.opts.profile !== 'baseline'
-          ? t('用户确认了方案，计划模式已关闭。\n按方案开始做；多步依赖任务先用 update_task_graph 建立或启动任务图，再用 update_todos 同步面板进度。')
+          ? t('用户确认了方案，计划模式已关闭。\n按方案开始做；多步依赖任务用 update_task_graph 建立并推进任务图即可（简单步骤可用 update_todos）。')
           : t('用户确认了方案，计划模式已关闭。\n按方案开始做；步骤多就先用 update_todos 列出来。'),
       );
     }
@@ -1101,14 +1176,14 @@ export class AgentHub {
   }
 
   private availableToolNames(): string[] {
-    return this.tools.filter((tool) => this.vision || !tool.vision).map((tool) => tool.name);
+    return this.tools.filter((tool) => this.toolAllowed(tool)).map((tool) => tool.name);
   }
 
   /** The instructions with the memory after them: set when a conversation opens and after condensing, so the cache holds. */
   private async promptFor(s: Pick<Session, 'projectId' | 'commercial' | 'lang'>): Promise<string> {
     const catalog = this.opts.profile !== 'baseline' ? await this.skills.catalog(this.availableToolNames()) : '';
     return [
-      systemPrompt(this.state.vision, s.commercial, s.lang, this.opts.profile !== 'baseline'),
+      systemPrompt(this.state.vision, s.commercial, s.lang, this.opts.profile !== 'baseline', this.canCritique),
       catalog,
       await this.memoryText(s.projectId),
       this.opts.evaluationInstructions ?? '',
@@ -1211,12 +1286,17 @@ export class AgentHub {
     for (const m of old) {
       if (m.role !== 'assistant') continue;
       for (const c of m.content) {
-        if (c.type !== 'toolCall' || c.name !== 'read_guide') continue;
-        const a = c.arguments as { name?: string; section?: string };
-        guides.add(a.section ? `${a.name} · ${a.section}` : String(a.name));
+        if (c.type === 'toolCall' && c.name === 'read_guide') {
+          const a = c.arguments as { name?: string; section?: string };
+          if (a.name) guides.add(a.section ? `${a.name} · ${a.section}` : String(a.name));
+        } else if (c.type === 'toolCall' && c.name === 'read_skill') {
+          const a = c.arguments as { id?: string; resource?: string; section?: string };
+          if (a.id) guides.add(a.section ? `${a.id} · ${a.section}` : a.resource ? `${a.id}/${a.resource}` : a.id);
+        }
       }
     }
-    if (guides.size) lines.push(`- 读过的手册（原文已经不在上下文里了，用到时用 read_guide 重新读那一节）：${[...guides].join('、')}`);
+    const guideTool = this.opts.profile !== 'baseline' ? 'read_skill' : 'read_guide';
+    if (guides.size) lines.push(`- 读过的手册（原文已经不在上下文里了，用到时用 ${guideTool} 重新读那一节）：${[...guides].join('、')}`);
     return lines.length ? `整理时的状态：\n${lines.join('\n')}` : '';
   }
 
@@ -1579,7 +1659,7 @@ export class AgentHub {
         systemPrompt: await this.promptFor(s),
         model: this.model,
         thinkingLevel: this.thinking,
-        tools: this.tools.filter((def) => this.vision || !def.vision).map((def) => this.agentTool(def, s)),
+        tools: this.tools.filter((def) => this.toolAllowed(def)).map((def) => this.agentTool(def, s)),
         messages,
       },
       streamFn: (model, context, options) => {
@@ -1666,14 +1746,13 @@ export class AgentHub {
           return structuredClone(next);
         },
         activateSkill: async (id) => {
-          await this.skills.compose([id], this.tools.filter((tool) => this.vision || !tool.vision).map((tool) => tool.name));
+          await this.skills.compose([id], this.availableToolNames());
           const scope = s.taskGraph.tasks.find((task) => ['running', 'reviewing', 'ready'].includes(task.status))?.id;
           s.activeSkills = [...(s.activeSkillsScope === scope ? s.activeSkills : []).filter((x) => x !== id), id].slice(-3);
           s.activeSkillsScope = scope;
           await this.save(s);
         },
         validateTask: (id) => this.validateTask(s, id),
-        toolCatalog: () => this.tools.filter((tool) => this.vision || !tool.vision).map((tool) => ({ ...toolMetadata(tool), requiresApproval: Boolean(tool.approve) || (!tool.readOnly && this.approvalMode === 'always') || Boolean(tool.prompts && this.approvalMode === 'prompts') })),
         critique: (request, signal) => this.critique(s, request, signal),
       },
       notify: (what, items) => this.watch(s, what, items),
@@ -1830,9 +1909,11 @@ export class AgentHub {
         this.checkRunBudget(s);
         s.controller?.reserve('toolCalls');
         if (GENERATES.has(def.name)) await this.syncGraph(s);
-        const planAllowed = def.readOnly || (def.name === 'update_task_graph' && (args as Record<string, unknown>)?.action === 'plan');
+        const argsObj = (args ?? {}) as Record<string, unknown>;
+        const isReadOnlyCall = Boolean(def.readOnly) || (def.name === 'update_task_graph' && argsObj.action === 'read');
+        const planAllowed = isReadOnlyCall || (def.name === 'update_task_graph' && argsObj.action === 'plan');
         if (s.plan && !planAllowed) throw new Error(t('现在是计划模式，不能执行「{label}」：先用 present_plan 把方案交给用户确认', { label: t(def.label) }));
-        const bound = GENERATES.has(def.name) ? this.generationTask(s, (args as Record<string, unknown>).task_id) : undefined;
+        const bound = GENERATES.has(def.name) ? this.generationTask(s, argsObj.task_id) : undefined;
         const taskBinding = bound ? { id: bound.id, attempt: bound.attempts } : undefined;
         // Three times the same call in a row: the answer will not change, so tell the model to move on.
         const call = `${def.name}:${JSON.stringify(args)}`;
@@ -1855,7 +1936,7 @@ export class AgentHub {
         // The prompts the user reads (and may edit) before anything is generated from them.
         const review = this.approvalMode !== 'risky' && def.prompts ? def.prompts(args as Record<string, unknown>).filter((p) => p.text.trim()) : [];
         // Tools with their own card (video batches, deleting) already ask, with more to say than this one.
-        if (!def.readOnly && !def.approve && (this.approvalMode === 'always' || review.length)) {
+        if (!isReadOnlyCall && !def.approve && (this.approvalMode === 'always' || review.length)) {
           const summary = def.describe(args as Record<string, unknown>);
           return {
             content: [
@@ -2043,12 +2124,14 @@ export class AgentHub {
 
   /** Separate request with images and criteria only: no creator dialogue or executable tools. */
   private async critique(s: Session, request: CritiqueRequest, signal?: AbortSignal): Promise<VisualCritique> {
-    if (!this.model || !this.vision) throw new Error('独立视觉审查需要支持图片输入的模型');
+    const critic = this.criticModel;
+    if (!critic) throw new Error('独立视觉审查需要支持图片输入的模型');
+    const criticName = `${critic.provider}/${critic.id}`;
     this.checkRunBudget(s);
     s.controller?.reserve('modelCalls');
     const structured = this.opts.enhancement !== 'legacy';
     if (structured && !request.criteria?.length) throw new Error('独立审查需要逐条验收标准');
-    const reply = await this.models.completeSimple(this.model, {
+    const reply = await this.models.completeSimple(critic, {
       systemPrompt: structured ? STRUCTURED_CRITIC_PROMPT : CRITIC_PROMPT,
       messages: [{ role: 'user', timestamp: Date.now(), content: [
         { type: 'text', text: JSON.stringify({ objective: request.objective, ...(structured ? { criteria: request.criteria, coverage: request.coverage } : { thresholds: request.thresholds }), labels: request.labels }) },
@@ -2056,17 +2139,17 @@ export class AgentHub {
       ] }],
     }, { signal: AbortSignal.any([...(signal ? [signal] : []), ...(s.controller ? [s.controller.signal] : []), ...(structured ? [AbortSignal.timeout(60000)] : [])]), maxTokens: structured ? 4000 : 3000 });
     this.addUsage(s, reply);
-    this.recordTrace(s, { type: 'model', tool: 'visual_critic', ...this.traceUsage(reply), ok: !['error', 'aborted', 'length'].includes(reply.stopReason), ...(['error', 'aborted', 'length'].includes(reply.stopReason) ? { error: traceError(reply.errorMessage ?? `Critic ${reply.stopReason}`) } : {}) });
+    this.recordTrace(s, { type: 'model', tool: 'visual_critic', model: criticName, ...this.traceUsage(reply), ok: !['error', 'aborted', 'length'].includes(reply.stopReason), ...(['error', 'aborted', 'length'].includes(reply.stopReason) ? { error: traceError(reply.errorMessage ?? `Critic ${reply.stopReason}`) } : {}) });
     this.emit({ projectId: s.projectId, usage: s.usage });
     if (['error', 'aborted', 'length'].includes(reply.stopReason)) throw new Error('独立审查未完成，本次没有记录通过结论');
     const text = reply.content.map((c) => c.type === 'text' ? c.text : '').join('');
-    return structured ? parseStructuredCritique(text, { ...request, criteria: request.criteria!, model: this.state.model }) : parseCritique(text, { ...request, model: this.state.model });
+    return structured ? parseStructuredCritique(text, { ...request, criteria: request.criteria!, model: criticName }) : parseCritique(text, { ...request, model: criticName });
   }
 
   private recordTrace(s: Session, event: Omit<AgentTraceEvent, 'id' | 'runId' | 'at'>, runId = s.runId ?? 'recovery') {
     const at = Date.now();
     const start = event.type === 'tool_end' ? s.trace.findLast((e) => e.type === 'tool_start' && e.callId === event.callId) : undefined;
-    const entry = { ...event, ...(start ? { durationMs: at - start.at } : {}), id: nanoid(12), runId, at, model: this.state.model };
+    const entry = { model: this.state.model, ...event, ...(start ? { durationMs: at - start.at } : {}), id: nanoid(12), runId, at };
     // Keep the existing flat export metadata-only; richer evidence lives in the explicit per-run API.
     const { arguments: _arguments, result: _result, response: _response, ...legacy } = entry;
     s.trace.push(legacy);
@@ -2292,17 +2375,19 @@ export class AgentHub {
   private async compact(s: Session, keep: number, focus?: string): Promise<'done' | 'short' | 'failed'> {
     const messages = s.agent.state.messages;
     const turns = messages.flatMap((m, i) => (m.role === 'user' ? [i] : []));
-    if (!this.model || turns.length <= keep) return 'short';
+    const model = this.summaryModel;
+    if (!model || turns.length <= keep) return 'short';
+    const modelName = `${model.provider}/${model.id}`;
     const cut = turns[turns.length - keep];
     const early = messages.slice(0, cut);
     const old = early.filter((m) => m.role !== 'system');
     if (old.length < 4) return 'short';
     this.event(s, focus === undefined ? t('对话比较长了，正在把较早的部分整理成摘要…') : t('正在把较早的对话整理成摘要…'));
     // In characters: Chinese runs about a token each, so this fits even a small window.
-    const transcript = transcriptText(old, Math.min(120_000, Math.floor((this.model.contextWindow || Infinity) * 0.6)));
+    const transcript = transcriptText(old, Math.min(120_000, Math.floor((model.contextWindow || Infinity) * 0.6)));
     const memory = await this.memoryText(s.projectId);
     s.controller?.reserve('modelCalls');
-    const reply = await this.models.completeSimple(this.model, {
+    const reply = await this.models.completeSimple(model, {
       systemPrompt: SUMMARY_PROMPT,
       messages: [
         {
@@ -2318,7 +2403,7 @@ export class AgentHub {
       .join('')
       .trim();
     this.addUsage(s, reply);
-    this.recordTrace(s, { type: 'model', tool: 'condense', ...this.traceUsage(reply), ok: !['aborted', 'error'].includes(reply.stopReason) });
+    this.recordTrace(s, { type: 'model', tool: 'condense', model: modelName, ...this.traceUsage(reply), ok: !['aborted', 'error'].includes(reply.stopReason) });
     const summary = text.replace(MEMORY_UPDATES, '').trim();
     if (reply.stopReason === 'error' || !summary) {
       this.event(s, t('整理摘要没成功，先保持原样'));
@@ -2366,6 +2451,7 @@ export class AgentHub {
     try {
       result = await this.compact(s, 1, focus?.trim().slice(0, 500) ?? '');
     } finally {
+      await this.traceStore.flush().catch((error) => console.error('agent: could not flush condense trace', error));
       controller.finish(result !== 'failed');
       const queued = drainQueued(s.agent);
       if (queued.length) {

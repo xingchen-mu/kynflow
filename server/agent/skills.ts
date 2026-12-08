@@ -5,14 +5,39 @@ import { fileURLToPath } from 'node:url';
 import type { AgentSkillInfo } from '../../shared/types.ts';
 import { createHash } from 'node:crypto';
 import { ToolExecutionError } from './tool-errors.ts';
+import { t } from '../i18n.ts';
+import { GUIDES, type Guide } from './guides.ts';
+import { cosine, type Embedder } from './embeddings.ts';
+import { bm25Rank, tokenize } from './retrieval.ts';
 
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_SKILL_BYTES = 48_000;
 const BUILTIN = fileURLToPath(new URL('./skills/', import.meta.url));
 interface Skill extends AgentSkillInfo { directory: string; instructions: string }
 
+const SKILL_GUIDE: Record<string, string> = {
+  'short-drama': 'short_drama',
+  'viral-replication': 'viral_replication',
+  'prompt-engineering': 'qwen_image',
+};
+
+export function findGuide(id: string): Guide | undefined {
+  return GUIDES.find((g) => g.id === id);
+}
+
+function readGuideText(guide: Guide, section?: string): { text: string; summary: string } {
+  const sections = section ? guide.sections.filter((s) => s.id === section) : guide.sections;
+  if (!sections.length) {
+    throw new Error(`${guide.id} 手册里没有 ${section} 这一节，现有：${guide.sections.map((s) => s.id).join('、')}`);
+  }
+  return {
+    text: sections.map((s) => s.text).join('\n\n'),
+    summary: sections.length === 1 ? t('{guide} · {section}', { guide: t(guide.title), section: t(sections[0].title) }) : t(guide.title),
+  };
+}
+
 /** Small, explicit metadata format; no executable code and no YAML dependency. */
-function parseSkill(text: string): { name: string; description: string; tools: string[]; instructions: string } {
+function parseSkill(text: string): { name: string; description: string; tools: string[]; triggers?: string[]; instructions: string } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(text);
   if (!match) throw new Error('SKILL.md 需要 frontmatter');
   const metadata = new Map(match[1].split(/\r?\n/).map((line) => {
@@ -22,7 +47,14 @@ function parseSkill(text: string): { name: string; description: string; tools: s
   const name = metadata.get('name') ?? '';
   const description = metadata.get('description') ?? '';
   if (!name || name.length > 100 || !description || description.length > 500 || !match[2].trim()) throw new Error('技能需要 name、description 和正文');
-  return { name, description, tools: (metadata.get('tools') ?? '').split(',').map((s) => s.trim()).filter(Boolean), instructions: match[2].trim() };
+  const triggers = (metadata.get('triggers') ?? '').split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+  return {
+    name,
+    description,
+    tools: (metadata.get('tools') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    ...(triggers.length ? { triggers } : {}),
+    instructions: match[2].trim(),
+  };
 }
 
 /** Resolve symlinks as well as '..': user references may never leave their skill directory. */
@@ -60,20 +92,15 @@ async function readSkillFile(root: string, resource: string): Promise<string> {
   }
 }
 
-function skillTerms(query: string): string[] {
-  const lower = query.toLowerCase();
-  const terms = new Set<string>();
-  for (const match of lower.matchAll(/[a-z0-9_-]{2,}/g)) terms.add(match[0]);
-  for (const match of lower.matchAll(/[\p{Script=Han}]{2,}/gu)) {
-    const run = match[0];
-    for (let i = 0; i < run.length - 1; i++) terms.add(run.slice(i, i + 2));
-  }
-  return [...terms];
-}
-
 export class SkillEngine {
   private cache?: { signature: string; skills: Skill[] };
-  constructor(private userRoot: string, private builtinRoot = BUILTIN) {}
+  private vectorCache?: { model: string; signature: string; vectors: Map<string, number[]> };
+  constructor(private userRoot: string, private builtinRoot = BUILTIN, private embedder?: Embedder) {}
+
+  setEmbedder(embedder?: Embedder) {
+    this.embedder = embedder;
+    this.vectorCache = undefined;
+  }
 
   private async discover(): Promise<Skill[]> {
     const candidates: { source: 'builtin' | 'user'; name: string; directory: string; stamp: string }[] = [];
@@ -107,6 +134,7 @@ export class SkillEngine {
     }
     const result = [...skills.values()];
     this.cache = { signature, skills: result };
+    if (this.vectorCache && this.vectorCache.signature !== signature) this.vectorCache = undefined;
     return result;
   }
 
@@ -114,26 +142,97 @@ export class SkillEngine {
     return (await this.discover()).map(({ directory: _directory, instructions: _instructions, ...info }) => info);
   }
 
-  async read(id: string, resource?: string): Promise<string> {
-    if (!ID.test(id)) throw new Error('技能 id 无效');
+  async readDetailed(id: string, resource?: string, section?: string): Promise<{ text: string; summary: string; skillId?: string }> {
+    const directGuide = findGuide(id);
+    if (directGuide) {
+      if (resource) throw new Error('手册请用 section 按节读取，不支持 resource');
+      return { ...readGuideText(directGuide, section), skillId: undefined };
+    }
+    if (!ID.test(id)) throw new Error('技能或手册 id 无效');
     const skill = (await this.discover()).find((s) => s.id === id);
-    if (!skill) throw new Error('技能不存在，用 list_skills 查看');
-    if (!resource || resource === 'SKILL.md') return skill.instructions;
+    if (!skill) throw new Error('技能或手册不存在，可不传 id 调用 read_skill 查看目录');
+    if (section !== undefined) {
+      if (resource && resource !== 'SKILL.md') throw new Error('读取手册分节时请省略 resource');
+      const companionId = SKILL_GUIDE[skill.id];
+      const companion = companionId ? findGuide(companionId) : undefined;
+      if (!companion) throw new Error(`技能 ${skill.id} 没有分节手册，请省略 section 或用 resource 读取 references/`);
+      return { ...readGuideText(companion, section), skillId: skill.id };
+    }
+    if (!resource || resource === 'SKILL.md') return { text: skill.instructions, summary: t('读取专业技能'), skillId: skill.id };
     if (!/^(references|schemas)\//.test(resource) || !/\.(md|json|txt)$/.test(resource)) throw new Error('只支持技能 references/ 或 schemas/ 下的文本资源');
-    return readSkillFile(skill.directory, resource);
+    return { text: await readSkillFile(skill.directory, resource), summary: t('读取专业技能'), skillId: skill.id };
   }
 
-  /** Deterministic lexical retrieval; a match recommends knowledge, never permissions. */
+  async read(id: string, resource?: string, section?: string): Promise<string> {
+    return (await this.readDetailed(id, resource, section)).text;
+  }
+
+  private async skillVectors(skills: AgentSkillInfo[]): Promise<Map<string, number[]> | undefined> {
+    const embedder = this.embedder;
+    const signature = this.cache?.signature ?? '';
+    if (!embedder || !skills.length) return undefined;
+    if (this.vectorCache?.model === embedder.model && this.vectorCache.signature === signature) {
+      return this.vectorCache.vectors;
+    }
+    const texts = skills.map((s) => `${s.name}：${s.description}${s.triggers?.length ? `（${s.triggers.join('、')}）` : ''}`);
+    const vectors = await embedder.embed(texts);
+    const map = new Map<string, number[]>();
+    skills.forEach((s, i) => {
+      if (vectors[i]) map.set(s.id, vectors[i]);
+    });
+    this.vectorCache = { model: embedder.model, signature, vectors: map };
+    return map;
+  }
+
+  /** Lexical BM25 + trigger retrieval with optional embedding similarity boost; recommends knowledge, never permissions. */
   async match(query: string, availableTools: string[], limit = 3): Promise<AgentSkillInfo[]> {
-    const terms = skillTerms(query);
-    if (!terms.length) return [];
-    const skills = await this.list();
-    return skills.filter((skill) => skill.tools.every((tool) => availableTools.includes(tool))).map((skill) => {
-      const title = `${skill.id} ${skill.name}`.toLowerCase();
-      const desc = skill.description.toLowerCase();
-      const score = terms.reduce((sum, term) => sum + (title.includes(term) ? 2 : desc.includes(term) ? 1 : 0), 0);
-      return { skill, score };
-    }).filter((entry) => entry.score >= 2).sort((a, b) => b.score - a.score || a.skill.id.localeCompare(b.skill.id)).slice(0, Math.max(0, Math.min(3, limit))).map((entry) => entry.skill);
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const all = await this.list();
+    const candidates = all.filter((skill) => skill.tools.every((tool) => availableTools.includes(tool)));
+    if (!candidates.length) return [];
+
+    const queryTokens = tokenize(trimmed);
+    const docs = candidates.map((skill) => ({
+      id: skill.id,
+      fields: [
+        { tokens: tokenize(`${skill.id} ${skill.name}`), weight: 2.5 },
+        { tokens: tokenize((skill.triggers ?? []).join(' ')), weight: 2.5 },
+        { tokens: tokenize(skill.description), weight: 1.0 },
+      ],
+    }));
+    const lexical = bm25Rank(queryTokens, docs);
+
+    let queryVector: number[] | undefined;
+    let docVectors: Map<string, number[]> | undefined;
+    if (this.embedder) {
+      try {
+        [docVectors, [queryVector]] = await Promise.all([
+          this.skillVectors(all),
+          this.embedder.embed([trimmed.slice(0, 1000)]),
+        ]);
+      } catch (err) {
+        console.warn('agent: skill embedding retrieval failed, falling back to lexical:', (err as Error).message);
+      }
+    }
+
+    const lowerQuery = trimmed.normalize('NFKC').toLowerCase();
+    return candidates
+      .map((skill) => {
+        const bm = lexical.get(skill.id) ?? { score: 0, matchedTerms: 0 };
+        const triggerHits = (skill.triggers ?? []).filter((trigger) => lowerQuery.includes(trigger.normalize('NFKC').toLowerCase())).length;
+        const titleHit = lowerQuery.includes(skill.id.toLowerCase()) || lowerQuery.includes(skill.name.normalize('NFKC').toLowerCase());
+        const docVec = docVectors?.get(skill.id);
+        const sim = queryVector && docVec ? cosine(queryVector, docVec) : 0;
+        const qualified = triggerHits >= 1 || titleHit || (bm.score > 0 && bm.matchedTerms >= 2) || sim >= 0.48;
+        if (!qualified) return { skill, score: 0 };
+        const score = bm.score + triggerHits * 2.0 + (titleHit ? 2.0 : 0) + (sim >= 0.42 ? sim * 4 : 0);
+        return { skill, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || a.skill.id.localeCompare(b.skill.id))
+      .slice(0, Math.max(0, Math.min(3, limit)))
+      .map((entry) => entry.skill);
   }
 
   async compose(ids: string[], availableTools: string[]): Promise<(AgentSkillInfo & { instructions: string })[]> {
@@ -151,8 +250,16 @@ export class SkillEngine {
   async catalog(availableTools?: string[]): Promise<string> {
     const all = await this.list();
     const skills = availableTools ? all.filter((s) => s.tools.every((tool) => availableTools.includes(tool))) : all;
-    if (!skills.length) return '';
-    return `可按需加载的专业技能（用 read_skill 读取，工具要求只作能力提示，不授予权限）：\n${skills.map((s) => `- ${s.id}: ${s.description}${s.tools.length ? `；需要 ${s.tools.join(', ')}` : ''}`).join('\n')}`;
+    const lines: string[] = [];
+    if (skills.length) {
+      lines.push(
+        `可按需加载的专业技能（用 read_skill 读取，工具要求只作能力提示，不授予权限）：\n${skills.map((s) => `- ${s.id}: ${s.description}${s.tools.length ? `；需要 ${s.tools.join(', ')}` : ''}`).join('\n')}`,
+      );
+    }
+    lines.push(
+      `专项手册（同样用 read_skill 读取，可传 section 只读一节）：\n${GUIDES.map((g) => `- ${g.id}: ${g.when}；分节：${g.sections.map((s) => s.id).join('、')}`).join('\n')}`,
+    );
+    return lines.join('\n\n');
   }
 }
 

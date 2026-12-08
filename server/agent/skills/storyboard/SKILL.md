@@ -2,6 +2,7 @@
 name: 分镜与空间连续性
 description: 将剧本转成可执行分镜；检查景别、人物左右、视线、轴线和前后镜头承接。
 tools: write_note, crop_image, mark_layout, visual_critic
+triggers: 分镜, 分镜表, 故事板, 轴线, 站位, 空间连续性, 剧本转分镜, 镜头表
 ---
 # 分镜与空间连续性
 
@@ -19,7 +20,7 @@ tools: write_note, crop_image, mark_layout, visual_critic
 ## 执行与输出格式
 用 write_note 留分镜表，每镜记录：编号、场景、用途、目标剪辑时长、景别/机位、站位/视线、动作起始与结束、道具状态、对白/声音、前镜承接与参考节点。生成时长与剪辑时长分开记录，按工具支持的时长生成后裁剪。
 
-可用 [单镜结构](schemas/shot.json) 记录最小数据；它不是生成工具的参数 Schema。复杂动作与较长台词的节拍见 read_guide 的 short_drama/shots。
+可用 [单镜结构](schemas/shot.json) 记录最小数据；它不是生成工具的参数 Schema。复杂动作与较长台词的节拍见 read_skill 的 short_drama/shots。
 
 同一场先定人物连线与相机所在侧，反打不等于把参考图水平翻转。多人、遮挡与交接用 mark_layout 画绝对位置；已有场景的近景可用 crop_image 取景。越轴有明确意图时，安排可见的过线运动或重新建立空间，不能无意左右反转。
 

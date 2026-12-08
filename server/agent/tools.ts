@@ -68,7 +68,6 @@ export interface ToolContext {
     updateGraph(action: TaskGraphAction): Promise<AgentTaskGraph>;
     activateSkill(id: string): Promise<void>;
     validateTask(id: string): Promise<AgentValidationResult[]>;
-    toolCatalog(): unknown;
     critique(request: CritiqueRequest, signal?: AbortSignal): Promise<VisualCritique>;
   };
   workflowRanks?: (pool: WorkflowLike[]) => Promise<WorkflowRank[]>;
@@ -1215,7 +1214,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
       name: 'record_review',
       label: msg('记检查结论'),
       description:
-        '看过结果之后，把结论写回节点：verdict 是 pass 或 fail；fail 时 reason 从这些里选：' +
+        '在图片或视频节点上记录人工/主模型自查备忘（不替代 visual_critic 独立视觉硬约束验收）：verdict 是 pass 或 fail；fail 时 reason 从这些里选：' +
         REVIEW_REASONS.map((r) => `${r}（${REASON_LABEL[r]}）`).join('、') +
         '，note 一句话写清哪里不对。结论留在节点上，之后的对话里 read_board 也看得到。' +
         `不通过的重做时，在 generate_image、batch_generate_images、generate_video、batch_generate_videos、run_workflow 里带 retry_of=<这个节点的 id>：每个结果最多重做 ${RETRY_LIMIT} 次；` +

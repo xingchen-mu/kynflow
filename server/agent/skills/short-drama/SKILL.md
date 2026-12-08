@@ -1,15 +1,16 @@
 ---
 name: 短剧制作
 description: 多镜头短剧、故事改编、角色设定和成片；先读现有短剧手册，再建立带验收条件的任务图。
-tools: read_guide, write_note, batch_generate_images, batch_generate_videos, visual_critic
+tools: read_skill, write_note, batch_generate_images, batch_generate_videos, visual_critic
+triggers: 短剧, 剧情短片, 故事改编, 改编剧本, 剧集, 角色设定, 多镜头短剧
 ---
 # 短剧制作
 
 ## 输入与范围
-输入故事/原作、目标时长、风格、已有角色与场景、用户要求的交付阶段。只要剧本就交付剧本，只要关键帧就做到关键帧。先用 read_guide 读 short_drama 的 overview，再按阶段读对应章节；已有授权覆盖的步骤不重复确认。
+输入故事/原作、目标时长、风格、已有角色与场景、用户要求的交付阶段。只要剧本就交付剧本，只要关键帧就做到关键帧。先用 read_skill 读 short_drama 的 overview，再按阶段读对应章节；已有授权覆盖的步骤不重复确认。
 
 ## 创作决策
-- 有原作：用 read_guide 读 drama_craft 的 adaptation，锁定关键事件、动机、关系和结局。需要压缩时说明删并理由，不为方便生成而改掉用户要求。
+- 有原作：用 read_skill 读 drama_craft 的 adaptation，锁定关键事件、动机、关系和结局。需要压缩时说明删并理由，不为方便生成而改掉用户要求。
 - 从零创作：读 drama_craft 的 genres 和 script；先定主角目标、阻力、行动与结果，再把信息转折变成可拍动作。每镜必须承担新信息、关系变化或情绪反应。
 - 对话密集：留够台词和反应时长，必要时减少镜头；不要把原台词无声删短。
 - 复杂打斗、群像、交接道具：先拆关键动作与空间状态，保留用户要求的事件；技术限制需要改写时让取舍可见。

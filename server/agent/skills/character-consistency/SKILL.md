@@ -2,6 +2,7 @@
 name: 角色与道具一致性
 description: 同一角色跨镜头、服装或产品跨图片的一致性；需要可信参考与独立 identity 验收。
 tools: view_images, list_workflows, run_workflow, visual_critic
+triggers: 角色一致, 同一角色, 换装, 换外套, 保持人脸, 保留脸, 发型一致, 人物一致, 色号, 包装一致
 ---
 # 角色与道具一致性
 

@@ -11,7 +11,7 @@ import { SkillEngine } from '../server/agent/skills.ts';
 process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'kynflow-agent-test-'));
 const testDataRoot = process.env.DATA_DIR;
 const { config } = await import('../server/config.ts');
-const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } = await import('@earendil-works/pi-ai');
+const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } = await import('@earendil-works/pi-ai');
 const { AssetStore, publicAsset } = await import('../server/assets/store.ts');
 const { ProjectStore } = await import('../server/projects/store.ts');
 const { AgentHub, clearOldToolUse, compactError, compactThreshold, drainQueued, lastUsageSize } = await import('../server/agent/runtime.ts');
@@ -523,7 +523,7 @@ test('clearing old tool use takes results and long arguments of all but the late
 
 test('past the clearing mark, old tool results are cleared before the next request, without a summary', async () => {
   const board = await projects.create('clearing');
-  const reads = Array.from({ length: 8 }, (_, i) => fauxToolCall('read_guide', { name: 'short_drama' }, { id: `read${i}` }));
+  const reads = Array.from({ length: 8 }, (_, i) => fauxToolCall('read_skill', { id: 'short_drama' }, { id: `read${i}` }));
   let second = '';
   const { hub, emitted } = await hubWith(
     fakeTasks(),
@@ -544,7 +544,7 @@ test('past the clearing mark, old tool results are cleared before the next reque
   const events = emitted.flatMap((e) => (e.entry?.kind === 'event' ? [e.entry.text] : []));
   assert.equal(events.length, 1, events.join(' | '));
   assert.match(events[0], /^已清掉 2 处较早的工具结果，上下文少了 \d+ 字$/);
-  assert.equal((second.match(/\[已清掉较早的 read_guide 结果/g) ?? []).length, 2, 'the two oldest of eight, the latest six stay');
+  assert.equal((second.match(/\[已清掉较早的 read_skill 结果/g) ?? []).length, 2, 'the two oldest of eight, the latest six stay');
   assert.ok(!second.includes('<canvas_summary>'));
 });
 
@@ -741,7 +741,7 @@ test('condensing writes down what lasts, notes where the work stands, and the ne
   let asked = '';
   let after = '';
   const { hub } = await hubWith(fakeTasks(), [
-    fauxAssistantMessage(fauxToolCall('read_guide', { name: 'short_drama', section: 'shots' })),
+    fauxAssistantMessage(fauxToolCall('read_skill', { id: 'short_drama', section: 'shots' })),
     say('读完了'),
     fauxAssistantMessage(fauxToolCall('update_todos', { todos: [{ content: '出关键帧', status: 'completed' }, { content: '出视频', status: 'in_progress' }] })),
     say('开始出视频'),
@@ -2033,4 +2033,205 @@ test('harnessContext syncs taskGraph before matching skills and noteMemoryChange
   assert.match(seenTurnTails[0], /红风衣/);
   assert.match(seenTurnTails[1], /绿斗篷/);
   assert.doesNotMatch(seenTurnTails[1], /红风衣/);
+});
+
+test('enhanced profile consolidates guide/task/skill tools while baseline keeps read_guide', async () => {
+  const board = await projects.create('tool-consolidation');
+  let enhancedTools: string[] = [];
+  const { hub } = await hubWith(
+    fakeTasks(),
+    [
+      async (ctx) => {
+        enhancedTools = getCurrentTools(ctx.messages).map((t) => t.name);
+        return fauxAssistantMessage([
+          fauxToolCall('read_skill', {}),
+          fauxToolCall('read_skill', { id: 'short_drama', section: 'shots' }),
+          fauxToolCall('update_task_graph', { action: 'read' }),
+        ]);
+      },
+      say('完成工具核对'),
+    ],
+    { approvalMode: 'always' },
+  );
+  await hub.setPlan(board.id, true);
+  await hub.send(board.id, { text: '查看目录与任务图' });
+  const view = await settled(hub, board.id);
+  for (const removed of ['read_guide', 'read_tool_catalog', 'read_task_graph', 'list_skills']) {
+    assert.ok(!enhancedTools.includes(removed), `enhanced profile must omit ${removed}`);
+  }
+  assert.ok(enhancedTools.includes('read_skill'));
+  assert.ok(enhancedTools.includes('update_task_graph'));
+  assert.deepEqual(
+    view.entries.filter((e) => e.kind === 'tool').map((e) => [e.kind === 'tool' && e.tool, e.kind === 'tool' && e.status]),
+    [
+      ['read_skill', 'done'],
+      ['read_skill', 'done'],
+      ['update_task_graph', 'done'],
+    ],
+    'read_skill and update_task_graph(action=read) work in plan mode without approval cards',
+  );
+
+  // Baseline retains read_guide
+  const fauxBase = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', input: ['text', 'image'], contextWindow: 200_000 }] });
+  let baselineTools: string[] = [];
+  fauxBase.setResponses([
+    (ctx) => {
+      baselineTools = getCurrentTools(ctx.messages).map((t) => t.name);
+      return say('baseline');
+    },
+  ]);
+  const modelsBase = createModels();
+  modelsBase.setProvider(fauxBase.provider);
+  const baselineHub = new AgentHub(
+    { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {} } as unknown as ConstructorParameters<typeof AgentHub>[0],
+    () => {},
+    { models: modelsBase, model: 'faux/faux-1', profile: 'baseline' },
+  );
+  await baselineHub.init();
+  const baseBoard = await projects.create('baseline-tools');
+  await baselineHub.send(baseBoard.id, { text: '测试' });
+  await settled(baselineHub, baseBoard.id);
+  assert.ok(baselineTools.includes('read_guide'));
+});
+
+test('vision toggle hides direct vision tools while auxiliary vision model enables visual_critic and condensing', async () => {
+  const { default: sharp } = await import('sharp');
+  const board = await projects.create('vision-and-aux');
+  const png = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#2266cc' } }).png().toBuffer();
+  const stored = publicAsset(await assets.save(png, { filename: 'shot1.png', mime: 'image/png' }));
+  await projects.patchItems(board.id, { upsert: [{ id: 'shot1', kind: 'image', x: 0, y: 0, w: 64, h: 64, createdAt: 1, asset: stored }] });
+
+  // 1. Main model text-only (vision=false), no aux model -> all vision tools hidden
+  const fauxText = fauxProvider({ provider: 'faux', models: [{ id: 'text-only', input: ['text'], contextWindow: 200_000 }] });
+  let textOnlyTools: string[] = [];
+  fauxText.setResponses([
+    (ctx) => {
+      textOnlyTools = getCurrentTools(ctx.messages).map((t) => t.name);
+      return say('没有视觉工具');
+    },
+  ]);
+  const modelsNoVision = createModels();
+  modelsNoVision.setProvider(fauxText.provider);
+  const hubNoVision = new AgentHub(
+    { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {} } as unknown as ConstructorParameters<typeof AgentHub>[0],
+    () => {},
+    { models: modelsNoVision, model: 'faux/text-only' },
+    { agentConfig: () => ({ model: 'faux/text-only', vision: false, thinking: 'low', approvalMode: 'risky' as const }) } as ConstructorParameters<typeof AgentHub>[3],
+  );
+  await hubNoVision.init();
+  assert.equal(hubNoVision.status.vision, false);
+  assert.equal(hubNoVision.status.canCritique, false);
+  await hubNoVision.send(board.id, { text: '你好' });
+  await settled(hubNoVision, board.id);
+  for (const hidden of ['view_images', 'view_video_frames', 'review_items', 'visual_critic']) {
+    assert.ok(!textOnlyTools.includes(hidden), `${hidden} must be hidden when neither main nor aux supports vision`);
+  }
+
+  // 2. Main model vision=false + aux vision model -> visual_critic exposed & routed to aux; compact() routed to aux
+  const mainFaux = fauxProvider({ provider: 'main-text', models: [{ id: 'r1', input: ['text', 'image'], contextWindow: 200_000 }] });
+  const auxFaux = fauxProvider({ provider: 'aux-vl', models: [{ id: 'critic-vl', input: ['text', 'image'], contextWindow: 64_000 }] });
+  let hybridTools: string[] = [];
+  let auxSawCritique = false;
+  let auxSawSummary = false;
+  mainFaux.setResponses([
+    (ctx) => {
+      hybridTools = getCurrentTools(ctx.messages).map((t) => t.name);
+      return fauxAssistantMessage(fauxToolCall('visual_critic', {
+        id: 'shot1',
+        objective: '蓝天主视觉',
+        criteria: [
+          { id: 'c1', dimension: 'instruction', description: '符合蓝天主题', threshold: 80 },
+          { id: 'c2', dimension: 'quality', description: '清晰锐利', threshold: 75 },
+        ],
+      }));
+    },
+    say('已请辅助模型完成审查'),
+    say('第二轮'),
+    say('第三轮'),
+  ]);
+  auxFaux.setResponses([
+    (ctx) => {
+      auxSawCritique = Boolean(getCurrentSystemPrompt(ctx.messages).includes('visual') || JSON.stringify(ctx.messages).includes('蓝天主视觉'));
+      return say(JSON.stringify({
+        checks: [
+          { criterionId: 'c1', score: 92, evidence: '画面符合蓝天主视觉要求', visibility: 'observed' },
+          { criterionId: 'c2', score: 90, evidence: '画面干净清晰', visibility: 'observed' },
+        ],
+        diagnosis: '全部符合要求',
+      }));
+    },
+    (ctx) => {
+      auxSawSummary = Boolean(getCurrentSystemPrompt(ctx.messages).includes('整理画布助手和用户的一段较早的对话'));
+      return say('## 目标和要求\n- 蓝天主视觉');
+    },
+  ]);
+  const modelsHybrid = createModels();
+  modelsHybrid.setProvider(mainFaux.provider);
+  modelsHybrid.setProvider(auxFaux.provider);
+  const hubHybrid = new AgentHub(
+    { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {} } as unknown as ConstructorParameters<typeof AgentHub>[0],
+    () => {},
+    { models: modelsHybrid, model: 'main-text/r1', auxModel: 'aux-vl/critic-vl' },
+    {
+      agentConfig: () => ({
+        model: 'main-text/r1',
+        vision: false,
+        thinking: 'low',
+        approvalMode: 'risky' as const,
+        aux: { model: 'aux-vl/critic-vl', vision: true },
+      }),
+    } as ConstructorParameters<typeof AgentHub>[3],
+  );
+  await hubHybrid.init();
+  assert.equal(hubHybrid.status.vision, false);
+  assert.equal(hubHybrid.status.auxModel, 'aux-vl/critic-vl');
+  assert.equal(hubHybrid.status.canCritique, true);
+
+  await hubHybrid.send(board.id, { text: '帮我独立审查这张图' });
+  await settled(hubHybrid, board.id);
+  assert.ok(!hybridTools.includes('view_images'));
+  assert.ok(hybridTools.includes('visual_critic'));
+  assert.equal(auxSawCritique, true, 'visual_critic must run on auxModel');
+
+  await hubHybrid.send(board.id, { text: '第二句' });
+  await settled(hubHybrid, board.id);
+  await hubHybrid.send(board.id, { text: '第三句' });
+  await settled(hubHybrid, board.id);
+  await hubHybrid.condense(board.id);
+  assert.equal(auxSawSummary, true, 'compact() must run on auxModel');
+
+  const traces = await hubHybrid.runTraces(board.id);
+  const criticEvent = traces.flatMap((tr) => tr.events).find((e) => e.type === 'model' && e.tool === 'visual_critic');
+  const condenseEvent = traces.flatMap((tr) => tr.events).find((e) => e.type === 'model' && e.tool === 'condense');
+  assert.equal(criticEvent?.model, 'aux-vl/critic-vl');
+  assert.equal(condenseEvent?.model, 'aux-vl/critic-vl');
+  const reviewedItem = (await projects.get(board.id))?.items.find((i) => i.id === 'shot1');
+  assert.equal(reviewedItem?.critic?.model, 'aux-vl/critic-vl');
+});
+
+test('SettingsStore isolates agentAuxApiKey from cross-origin or empty agentBaseUrl', async () => {
+  const store = new SettingsStore();
+  await store.saveAgentConfig({
+    model: 'deepseek/deepseek-flash',
+    apiKey: 'main-secret',
+    auxModel: 'gpt-4o-mini',
+  });
+  assert.equal(store.agentConfig().aux?.apiKey, undefined, 'must not leak main apiKey when agentBaseUrl is unset');
+
+  await store.saveAgentConfig({
+    baseUrl: 'https://main.example.com/v1',
+    auxBaseUrl: 'https://aux.other.example.com/v1',
+  });
+  assert.equal(store.agentConfig().aux?.apiKey, undefined, 'must not leak main apiKey across origins');
+
+  await store.saveAgentConfig({
+    auxBaseUrl: 'https://main.example.com/aux/v1',
+  });
+  assert.equal(store.agentConfig().aux?.apiKey, 'main-secret', 'reuses main apiKey on matching origin');
+
+  await store.saveAgentConfig({
+    auxBaseUrl: 'https://aux.other.example.com/v1',
+    auxApiKey: 'aux-dedicated-secret',
+  });
+  assert.equal(store.agentConfig().aux?.apiKey, 'aux-dedicated-secret');
 });
