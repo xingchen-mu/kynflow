@@ -17,6 +17,15 @@ export function registerAgentRoutes(app: Hono, { agent, projects, series }: Pick
   // Before /api/agent/:projectId, which would take "commands" for a board id.
   app.get('/api/agent/commands', async (c) => c.json(await agent.commands()));
   app.get('/api/agent/skills', async (c) => c.json(await agent.listSkills()));
+  app.get('/api/agent/skills/:id', async (c) => {
+    const detail = await agent.getSkill(c.req.param('id'));
+    return detail ? c.json(detail) : c.json({ error: t('技能不存在') }, 404);
+  });
+  app.put('/api/agent/skills/:id', async (c) => c.json(await agent.saveSkill(c.req.param('id'), await c.req.json())));
+  app.delete('/api/agent/skills/:id', async (c) => {
+    const ok = await agent.deleteSkill(c.req.param('id'));
+    return ok ? c.json({ ok: true }) : c.json({ error: t('技能不存在') }, 404);
+  });
   app.put('/api/agent/commands', async (c) => c.json(await agent.saveCommands(await c.req.json())));
   app.get('/api/agent/:projectId', async (c) => c.json(await agent.view(c.req.param('projectId'))));
   app.post('/api/agent/:projectId/tasks/:taskId/feedback', async (c) => c.json(await agent.taskFeedback(c.req.param('projectId'), c.req.param('taskId'), await c.req.json())));
@@ -47,11 +56,15 @@ export function registerAgentRoutes(app: Hono, { agent, projects, series }: Pick
     c.json(await agent.deleteSession(c.req.param('projectId'), c.req.param('sessionId'))),
   );
   app.post('/api/agent/:projectId', async (c) => {
-    const body = await c.req.json<{ text?: string; selection?: string[]; view?: { x: number; y: number } }>();
+    const body = await c.req.json<{ text?: string; selection?: string[]; view?: { x: number; y: number }; skills?: unknown }>();
+    if (body.skills !== undefined && (!Array.isArray(body.skills) || body.skills.some((id) => typeof id !== 'string'))) {
+      throw new RequestError(t('请求格式错误'));
+    }
     await agent.send(c.req.param('projectId'), {
       text: typeof body.text === 'string' ? body.text : '',
       selection: Array.isArray(body.selection) ? body.selection.filter((id) => typeof id === 'string') : [],
       view: body.view,
+      ...(body.skills !== undefined ? { skills: body.skills as string[] } : {}),
     });
     return c.json({ ok: true });
   });

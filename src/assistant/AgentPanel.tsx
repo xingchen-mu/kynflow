@@ -1,8 +1,8 @@
-import { ArrowUp, Bell, Box, Bot, Brain, ChevronDown, CircleAlert, CircleCheck, ClipboardCheck, ClipboardList, Copy, FileText, FoldVertical, History, Hourglass, Loader2, MessageSquareText, Music, Pencil, Puzzle, RefreshCw, RotateCcw, Search, Sparkles, Square, SquarePen, StickyNote, Terminal, Trash2, X } from 'lucide-react';
+import { ArrowUp, Bell, BookOpen, Box, Bot, Brain, Check, ChevronDown, CircleAlert, CircleCheck, ClipboardCheck, ClipboardList, Copy, FileText, FoldVertical, History, Hourglass, Loader2, MessageSquareText, Music, Pencil, Puzzle, RefreshCw, RotateCcw, Search, Sparkles, Square, SquarePen, StickyNote, Terminal, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { thumbUrl } from '../../shared/media';
-import type { AgentCommand, AgentContext, AgentEntry, AgentEventData, AgentExtension, AgentQuestion, AgentSessionInfo, AgentStatus, AgentTodo, AgentUsage, AgentTaskGraph, AgentView, ApprovalMode } from '../../shared/types';
+import type { AgentCommand, AgentContext, AgentEntry, AgentEventData, AgentExtension, AgentQuestion, AgentSessionInfo, AgentSkillInfo, AgentStatus, AgentTodo, AgentUsage, AgentTaskGraph, AgentView, ApprovalMode } from '../../shared/types';
 import { builtinCommand, expandCommand, parseCommand } from '../../shared/commands';
 import { ensureVisible, revealItems } from '../canvas/view';
 import { kindLabel } from '../canvas/items';
@@ -18,6 +18,7 @@ import { CommandsModal, SlashMenu, type SlashItem, slashItems } from './Commands
 import { FeedbackModal } from './FeedbackModal';
 import { MemoryModal } from './Memory';
 import { QuestionCard } from './Question';
+import { SkillsModal } from './SkillsModal';
 import { TaskAcceptance } from './TaskAcceptance';
 import { Todos } from './Todos';
 
@@ -64,6 +65,10 @@ interface AgentState {
   context: AgentContext | null;
   /** The user's saved /commands. */
   commands: AgentCommand[];
+  /** Built-in and user-created creative skills. */
+  skills: AgentSkillInfo[];
+  /** Skill ids explicitly mounted for the next message (up to 3). */
+  pickedSkills: string[];
   /** Outside assistants detected on this machine, null until loaded. */
   extensions: AgentExtension[] | null;
   extensionsLoading: boolean;
@@ -90,6 +95,8 @@ export const useAgent = create<AgentState>(() => ({
   plan: false,
   context: null,
   commands: [],
+  skills: [],
+  pickedSkills: [],
   extensions: null,
   extensionsLoading: false,
   condense: null,
@@ -156,6 +163,19 @@ export async function loadCommands() {
   }
 }
 
+export async function loadSkills() {
+  try {
+    const skills = await api.agentSkills();
+    const known = new Set(skills.map((s) => s.id));
+    useAgent.setState((s) => ({
+      skills,
+      pickedSkills: s.pickedSkills.filter((id) => known.has(id)),
+    }));
+  } catch {
+    /* server offline */
+  }
+}
+
 /** Re-scans this machine for installed assistants and their MCP config. */
 export async function loadExtensions() {
   useAgent.setState({ extensionsLoading: true });
@@ -180,6 +200,7 @@ export function onAgentEvent(e: AgentEventData) {
       execution: null,
       plan: false,
       context: null,
+      pickedSkills: [],
       ...(e.sessionId ? { sessionId: e.sessionId } : {}),
     });
     void refreshAgent();
@@ -227,14 +248,23 @@ async function send() {
 async function sendText(text: string) {
   const { projectId, selection, viewport, screen } = useStore.getState();
   if (!text || !projectId) return;
-  useAgent.setState({ draft: '' });
+  const picked = useAgent.getState().pickedSkills;
+  useAgent.setState({ draft: '', pickedSkills: [] });
   try {
     // The agent reads the board from the server: let it see what was just added or moved.
     await savePending();
-    await api.sendAgent(projectId, { text, selection, view: viewportCenter(viewport, screen.w, screen.h - 160) });
+    await api.sendAgent(projectId, {
+      text,
+      selection,
+      view: viewportCenter(viewport, screen.w, screen.h - 160),
+      ...(picked.length ? { skills: picked } : {}),
+    });
   } catch (err) {
     toast((err as Error).message, 'error');
-    if (!useAgent.getState().draft) useAgent.setState({ draft: text });
+    useAgent.setState((s) => ({
+      ...(!s.draft ? { draft: text } : {}),
+      ...(picked.length && !s.pickedSkills.length ? { pickedSkills: picked } : {}),
+    }));
   }
 }
 
@@ -781,7 +811,7 @@ function usageText(u: AgentUsage): string {
 }
 
 export function AgentPanel() {
-  const { open, source, status, entries, running, usage, draft, todos, taskGraph, execution, plan, context, commands, condense, sessionId, sessions } = useAgent();
+  const { open, source, status, entries, running, usage, draft, todos, taskGraph, execution, plan, context, commands, skills, pickedSkills, condense, sessionId, sessions } = useAgent();
   const projectId = useStore((s) => s.projectId);
   const selection = useStore((s) => s.selection);
   const log = useRef<HTMLDivElement>(null);
@@ -789,6 +819,9 @@ export function AgentPanel() {
   const [active, setActive] = useState(0);
   const [managing, setManaging] = useState(false);
   const [remembering, setRemembering] = useState(false);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [skillQuery, setSkillQuery] = useState('');
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [history, setHistory] = useState(false);
   /** Thinking level and approval mode: changed here, saved as soon as they change. */
@@ -807,8 +840,20 @@ export function AgentPanel() {
   }, [open, projectId]);
 
   useEffect(() => {
-    if (open) void loadCommands();
+    if (open) {
+      void loadCommands();
+      void loadSkills();
+    }
   }, [open]);
+
+  useEffect(() => {
+    if (!skillPickerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSkillPickerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [skillPickerOpen]);
 
   useEffect(() => {
     if (open && source === 'extensions' && !useAgent.getState().extensions) void loadExtensions();
@@ -821,7 +866,46 @@ export function AgentPanel() {
   }, [entries, running, open]);
 
   const closeMemory = useCallback(() => setRemembering(false), []);
+  const closeSkills = useCallback(() => setSkillsOpen(false), []);
   const closeFeedback = useCallback(() => setFeedbackOpen(false), []);
+
+  const skillDisabledReason = (skill: AgentSkillInfo): string | null => {
+    if (!status) return null;
+    if (!status.vision && skill.tools.some((tool) => tool === 'view_images' || tool === 'view_video_frames')) {
+      return t('当前模型未启用视觉输入，无法使用该技能');
+    }
+    if (status.canCritique === false && skill.tools.includes('visual_critic')) {
+      return t('需要开启视觉输入或配置视觉审查模型后才可使用该技能');
+    }
+    return null;
+  };
+
+  const togglePickedSkill = (id: string) => {
+    const current = useAgent.getState().pickedSkills;
+    if (current.includes(id)) {
+      useAgent.setState({ pickedSkills: current.filter((x) => x !== id) });
+      return;
+    }
+    const skill = useAgent.getState().skills.find((s) => s.id === id);
+    const reason = skill ? skillDisabledReason(skill) : null;
+    if (reason) return toast(reason, 'info');
+    if (current.length >= 3) return toast(t('每次最多挂载 {n} 个技能', { n: 3 }), 'info');
+    useAgent.setState({ pickedSkills: [...current, id] });
+  };
+
+  const sortedSkills = [...skills].sort((a, b) => {
+    if (a.source !== b.source) return a.source === 'user' ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  const skillNeedle = skillQuery.trim().toLowerCase();
+  const pickerSkills = skillNeedle
+    ? sortedSkills.filter(
+        (s) =>
+          s.name.toLowerCase().includes(skillNeedle) ||
+          s.id.toLowerCase().includes(skillNeedle) ||
+          s.description.toLowerCase().includes(skillNeedle),
+      )
+    : sortedSkills;
   const tune = (patch: { thinking?: string; approval?: ApprovalMode }) => {
     setTuning((v) => v && { ...v, ...patch });
     void api
@@ -873,6 +957,9 @@ export function AgentPanel() {
             )}
             <button className="icon-btn small" title={t('记忆：助手跨对话记住的偏好和决定')} onClick={() => setRemembering(true)} disabled={!projectId}>
               <Brain />
+            </button>
+            <button className="icon-btn small" title={t('技能库：查看内置专业技能或创建自己的创作规范')} onClick={() => setSkillsOpen(true)}>
+              <BookOpen />
             </button>
             <button className="icon-btn small" title={t('经验与运行反馈：确认结果质量以优化工作流排序')} onClick={() => setFeedbackOpen(true)} disabled={!projectId}>
               <ClipboardCheck />
@@ -992,9 +1079,77 @@ export function AgentPanel() {
         </div>
       )}
 
-      <div className={`agent-input ${plan ? 'plan' : ''}`}>
+      {skillPickerOpen && <div className="agent-skill-scrim" onClick={() => setSkillPickerOpen(false)} />}
+      <div className={`agent-input ${plan ? 'plan' : ''} ${skillPickerOpen ? 'picking' : ''}`}>
         {slash && <SlashMenu items={slash} active={active} onPick={pick} onHover={setActive} onManage={() => setManaging(true)} />}
+        {skillPickerOpen && (
+          <div className="agent-skill-pop">
+            <div className="agent-skill-search">
+              <Search />
+              <input
+                autoFocus
+                value={skillQuery}
+                placeholder={t('搜索并挂载技能（最多 3 个）')}
+                onChange={(e) => setSkillQuery(e.target.value)}
+              />
+            </div>
+            <div className="agent-skill-list" data-scrollable>
+              {pickerSkills.length === 0 ? (
+                <div className="agent-slash-empty">{t('没有符合条件的技能')}</div>
+              ) : (
+                pickerSkills.map((skill) => {
+                  const picked = pickedSkills.includes(skill.id);
+                  const disabledReason = skillDisabledReason(skill);
+                  return (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      className={`agent-skill-row ${picked ? 'on' : ''} ${disabledReason ? 'disabled' : ''}`}
+                      title={disabledReason ?? skill.description}
+                      onClick={() => togglePickedSkill(skill.id)}
+                    >
+                      <span className="agent-skill-check">{picked && <Check />}</span>
+                      <span className="agent-skill-meta">
+                        <b>{skill.name}</b>
+                        <span>{skill.description}</span>
+                      </span>
+                      <span className={`fb-pill ${skill.source === 'user' ? 'ok' : 'muted'}`}>
+                        {skill.source === 'user' ? t('我的') : t('内置')}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <button
+              type="button"
+              className="agent-slash-item manage"
+              onClick={() => {
+                setSkillPickerOpen(false);
+                setSkillsOpen(true);
+              }}
+            >
+              {t('管理技能库…')}
+            </button>
+          </div>
+        )}
         {selection.length > 0 && <Attached ids={selection} />}
+        {pickedSkills.length > 0 && (
+          <div className="agent-picked-skills">
+            {pickedSkills.map((id) => {
+              const skill = skills.find((s) => s.id === id);
+              return (
+                <span key={id} className="agent-skill-chip" title={skill?.description ?? id}>
+                  <BookOpen />
+                  <span>{skill?.name ?? id}</span>
+                  <button type="button" title={t('取消挂载')} onClick={() => togglePickedSkill(id)}>
+                    <X />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        )}
         <textarea
           value={draft}
           rows={3}
@@ -1025,6 +1180,17 @@ export function AgentPanel() {
             onClick={() => void setPlan(!plan)}
           >
             <ClipboardList /> {t('计划模式')}
+          </button>
+          <button
+            className={`agent-skill-toggle ${pickedSkills.length || skillPickerOpen ? 'on' : ''}`}
+            disabled={!ready || !projectId}
+            title={t('为下一条消息挂载专业技能（最多 3 个）')}
+            onClick={() => {
+              setSkillPickerOpen((v) => !v);
+              setSkillQuery('');
+            }}
+          >
+            <BookOpen /> {pickedSkills.length ? t('技能 {n}', { n: pickedSkills.length }) : t('技能')}
           </button>
           {tuning && (
             <>
@@ -1105,6 +1271,7 @@ export function AgentPanel() {
       )}
 
       {remembering && projectId && <MemoryModal projectId={projectId} onClose={closeMemory} />}
+      {skillsOpen && <SkillsModal onClose={closeSkills} onChanged={loadSkills} pickedSkills={pickedSkills} onTogglePick={togglePickedSkill} />}
       {feedbackOpen && projectId && <FeedbackModal projectId={projectId} sessionId={sessionId} onClose={closeFeedback} />}
       {managing && <CommandsModal onClose={() => setManaging(false)} onSaved={(list) => useAgent.setState({ commands: list })} />}
     </div>

@@ -220,3 +220,61 @@ test('optional Embedder enables semantic search for skills and experiences and d
   assert.deepEqual(await store.search('amber perfume bottle'), []);
   assert.equal((await store.search('玻璃瓶 柔光箱'))[0]?.id, exp.id);
 });
+
+test('SkillEngine supports validated user skill get/save/remove while protecting builtins and symlinks', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'kynflow-skill-crud-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const userRoot = join(dir, 'user-skills');
+  const engine = new SkillEngine(userRoot);
+  const knownTools = new Set(['read_board', 'write_note', 'view_images']);
+
+  const saved = await engine.save(
+    'brand-hero',
+    {
+      name: '品牌\n主图规范',
+      description: '暗调护肤品\r\n白底与海报规范',
+      triggers: ['品牌主图', '护肤品\n专场'],
+      tools: ['read_board', 'write_note'],
+      instructions: '# 主图规则\n保持瓶身比例与标签清晰。',
+    },
+    knownTools,
+  );
+  assert.equal(saved.id, 'brand-hero');
+  assert.equal(saved.source, 'user');
+  assert.equal(saved.name, '品牌 主图规范');
+  assert.equal(saved.description, '暗调护肤品 白底与海报规范');
+  assert.deepEqual(saved.triggers, ['品牌主图', '护肤品 专场']);
+  assert.deepEqual(saved.tools, ['read_board', 'write_note']);
+
+  const fetched = await engine.get('brand-hero');
+  assert.equal(fetched?.instructions, '# 主图规则\n保持瓶身比例与标签清晰。');
+  const matched = await engine.match('来做一张品牌主图', ['read_board', 'write_note']);
+  assert.equal(matched[0]?.id, 'brand-hero');
+
+  const updated = await engine.save(
+    'brand-hero',
+    { name: '品牌主图 v2', description: '更新简介', triggers: [], tools: [], instructions: '新规范正文' },
+    knownTools,
+  );
+  assert.equal(updated.name, '品牌主图 v2');
+  assert.deepEqual(updated.tools, []);
+  assert.equal((await engine.get('brand-hero'))?.instructions, '新规范正文');
+
+  await assert.rejects(() => engine.save('short-drama', { name: 'x', description: 'y', instructions: 'z' }, knownTools), /内置/);
+  await assert.rejects(() => engine.remove('short-drama'), /内置/);
+  await assert.rejects(() => engine.save('../escape', { name: 'x', description: 'y', instructions: 'z' }), /小写字母/);
+  await assert.rejects(() => engine.save('Bad_Id', { name: 'x', description: 'y', instructions: 'z' }), /小写字母/);
+  await assert.rejects(() => engine.save('unknown-tool', { name: 'x', description: 'y', tools: ['evil_tool'], instructions: 'z' }, knownTools), /未知工具/);
+  await assert.rejects(() => engine.save('too-big', { name: 'x', description: 'y', instructions: 'a'.repeat(50_000) }), /48 KB/);
+
+  const symDir = join(userRoot, 'sym-skill');
+  const targetDir = join(dir, 'outside');
+  await mkdir(targetDir);
+  await symlink(targetDir, symDir);
+  await assert.rejects(() => engine.save('sym-skill', { name: 'x', description: 'y', instructions: 'z' }), /路径无效/);
+  await assert.rejects(() => engine.remove('sym-skill'), /路径无效/);
+
+  assert.equal(await engine.remove('brand-hero'), true);
+  assert.equal(await engine.get('brand-hero'), undefined);
+  assert.equal(await engine.remove('brand-hero'), false);
+});

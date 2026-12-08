@@ -2235,3 +2235,65 @@ test('SettingsStore isolates agentAuxApiKey from cross-origin or empty agentBase
   });
   assert.equal(store.agentConfig().aux?.apiKey, 'aux-dedicated-secret');
 });
+
+test('explicit skills on send activate into context, restore on rewind, and clean up on deleteSkill', async () => {
+  const board = await projects.create('explicit-skills');
+  await projects.patchItems(board.id, {
+    upsert: [{ id: 'n1', kind: 'text', x: 0, y: 0, w: 100, h: 100, name: '笔记', text: '选中节点', createdAt: 1 }],
+  });
+  const captured: string[] = [];
+  const { hub } = await hubWith(fakeTasks(), [
+    (ctx) => {
+      captured.push(JSON.stringify(ctx.messages.at(-1)));
+      return say('收到专属规范');
+    },
+    (ctx) => {
+      captured.push(JSON.stringify(ctx.messages.at(-1)));
+      return say('第二轮继续');
+    },
+    (ctx) => {
+      captured.push(JSON.stringify(ctx.messages.at(-1)));
+      return say('重发消息');
+    },
+  ]);
+
+  const saved = await hub.saveSkill('brand-spec', {
+    name: '品牌专属准则',
+    description: '只做极简白金配色',
+    instructions: '务必使用白金极简色调与纯白无影台面。',
+  });
+  assert.equal(saved.source, 'user');
+
+  // Even when the user text has zero lexical overlap, explicit skills inject into harness_context.
+  await hub.send(board.id, { text: '开始制作吧', selection: ['n1'], skills: ['brand-spec'] });
+  const firstView = await settled(hub, board.id);
+  assert.match(captured[0], /白金极简色调/);
+
+  // Rewinding restores pre-message activeSkills so the next unmounted turn doesn't keep it.
+  const firstUser = firstView.entries.find((e) => e.kind === 'user');
+  assert.ok(firstUser);
+  await hub.rewind(board.id, firstUser.id);
+  await hub.send(board.id, { text: '不带技能重来', selection: ['n1'] });
+  await settled(hub, board.id);
+  assert.doesNotMatch(captured[1], /白金极简色调/);
+
+  // Mounting again then deleting cleans live session activeSkills.
+  await hub.send(board.id, { text: '再次挂载', selection: ['n1'], skills: ['brand-spec'] });
+  await settled(hub, board.id);
+  assert.equal(await hub.deleteSkill('brand-spec'), true);
+  assert.equal(await hub.getSkill('brand-spec'), undefined);
+  await assert.rejects(() => hub.send(board.id, { text: '太多了', skills: ['short-drama', 'storyboard', 'lighting', 'composition'] }), /最多挂载 3 个/);
+
+  // Text-only hub refuses mounting a vision-dependent skill cleanly.
+  const fauxText = fauxProvider({ provider: 'faux', models: [{ id: 'text-only', input: ['text'], contextWindow: 200_000 }] });
+  const modelsText = createModels();
+  modelsText.setProvider(fauxText.provider);
+  const hubNoVision = new AgentHub(
+    { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {} } as unknown as ConstructorParameters<typeof AgentHub>[0],
+    () => {},
+    { models: modelsText, model: 'faux/text-only' },
+    { agentConfig: () => ({ model: 'faux/text-only', vision: false, thinking: 'low', approvalMode: 'risky' as const }) } as ConstructorParameters<typeof AgentHub>[3],
+  );
+  await hubNoVision.init();
+  await assert.rejects(() => hubNoVision.send(board.id, { text: '试试视觉技能', skills: ['product-photography'] }), /缺少必要工具/);
+});

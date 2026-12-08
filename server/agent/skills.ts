@@ -1,17 +1,21 @@
 import { constants } from 'node:fs';
-import fs, { lstat, readdir, realpath, stat } from 'node:fs/promises';
+import fs, { lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentSkillInfo } from '../../shared/types.ts';
+import type { AgentSkillDetail, AgentSkillInfo } from '../../shared/types.ts';
 import { createHash } from 'node:crypto';
+import { nanoid } from 'nanoid';
 import { ToolExecutionError } from './tool-errors.ts';
+import { RequestError } from '../workflows/index.ts';
 import { t } from '../i18n.ts';
 import { GUIDES, type Guide } from './guides.ts';
 import { cosine, type Embedder } from './embeddings.ts';
 import { bm25Rank, tokenize } from './retrieval.ts';
 
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_SKILL_BYTES = 48_000;
+const MAX_USER_SKILLS = 100;
 const BUILTIN = fileURLToPath(new URL('./skills/', import.meta.url));
 interface Skill extends AgentSkillInfo { directory: string; instructions: string }
 
@@ -95,7 +99,14 @@ async function readSkillFile(root: string, resource: string): Promise<string> {
 export class SkillEngine {
   private cache?: { signature: string; skills: Skill[] };
   private vectorCache?: { model: string; signature: string; vectors: Map<string, number[]> };
+  private writeQueue: Promise<unknown> = Promise.resolve();
   constructor(private userRoot: string, private builtinRoot = BUILTIN, private embedder?: Embedder) {}
+
+  private serializeWrite<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(op);
+    this.writeQueue = next.catch(() => {});
+    return next;
+  }
 
   setEmbedder(embedder?: Embedder) {
     this.embedder = embedder;
@@ -140,6 +151,137 @@ export class SkillEngine {
 
   async list(): Promise<AgentSkillInfo[]> {
     return (await this.discover()).map(({ directory: _directory, instructions: _instructions, ...info }) => info);
+  }
+
+  async get(id: string): Promise<AgentSkillDetail | undefined> {
+    if (!ID.test(id)) throw new RequestError(t('技能 ID 只能用小写字母、数字和连字符（最长 64 字符）'));
+    const skill = (await this.discover()).find((s) => s.id === id);
+    if (!skill) return undefined;
+    const { directory: _directory, ...detail } = skill;
+    return detail;
+  }
+
+  async save(id: string, raw: unknown, knownTools?: ReadonlySet<string>): Promise<AgentSkillDetail> {
+    return this.serializeWrite(async () => {
+      if (!ID.test(id)) throw new RequestError(t('技能 ID 只能用小写字母、数字和连字符（最长 64 字符）'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new RequestError(t('请求格式错误'));
+      const data = raw as Record<string, unknown>;
+      if (typeof data.name !== 'string' || typeof data.description !== 'string' || typeof data.instructions !== 'string') {
+        throw new RequestError(t('请求格式错误'));
+      }
+      const name = data.name.replace(/[\r\n]+/g, ' ').trim();
+      if (!name || name.length > 100) throw new RequestError(t('技能名称不能为空，且不超过 100 字'));
+      const description = data.description.replace(/[\r\n]+/g, ' ').trim();
+      if (!description || description.length > 500) throw new RequestError(t('技能简介不能为空，且不超过 500 字'));
+      const instructions = data.instructions.replace(/\r\n/g, '\n').trim();
+      if (!instructions) throw new RequestError(t('技能正文不能为空'));
+
+      let triggers: string[] = [];
+      if (data.triggers !== undefined) {
+        if (!Array.isArray(data.triggers) || data.triggers.some((v) => typeof v !== 'string')) {
+          throw new RequestError(t('请求格式错误'));
+        }
+        triggers = [...new Set(data.triggers.map((v) => (v as string).replace(/[\r\n,，、]+/g, ' ').trim()).filter(Boolean))];
+        if (triggers.length > 30 || triggers.some((v) => v.length > 40)) {
+          throw new RequestError(t('触发词最多 30 个，每个不超过 40 字'));
+        }
+      }
+
+      let tools: string[] = [];
+      if (data.tools !== undefined) {
+        if (!Array.isArray(data.tools) || data.tools.some((v) => typeof v !== 'string')) {
+          throw new RequestError(t('请求格式错误'));
+        }
+        tools = [...new Set(data.tools.map((v) => (v as string).replace(/[\r\n,]+/g, ' ').trim()).filter(Boolean))];
+        if (tools.length > 30) throw new RequestError(t('依赖工具最多 30 个'));
+        const invalid = tools.filter((tool) => !TOOL_NAME.test(tool) || (knownTools && !knownTools.has(tool)));
+        if (invalid.length) throw new RequestError(t('包含未知工具：{list}', { list: invalid.join(', ') }));
+      }
+
+      const current = await this.discover();
+      if (current.some((s) => s.id === id && s.source === 'builtin')) {
+        throw new RequestError(t('内置技能不能修改，请复制后使用新的 ID'));
+      }
+      const userSkills = current.filter((s) => s.source === 'user');
+      if (!userSkills.some((s) => s.id === id) && userSkills.length >= MAX_USER_SKILLS) {
+        throw new RequestError(t('自定义技能最多 {n} 个', { n: MAX_USER_SKILLS }));
+      }
+
+      const header = [
+        '---',
+        `name: ${name}`,
+        `description: ${description}`,
+        ...(tools.length ? [`tools: ${tools.join(', ')}`] : []),
+        ...(triggers.length ? [`triggers: ${triggers.join(', ')}`] : []),
+        '---',
+      ].join('\n');
+      const markdown = `${header}\n${instructions}\n`;
+      if (Buffer.byteLength(markdown, 'utf8') > MAX_SKILL_BYTES) {
+        throw new RequestError(t('技能内容不能超过 48 KB'));
+      }
+      parseSkill(markdown);
+
+      await mkdir(this.userRoot, { recursive: true });
+      const rootInfo = await lstat(this.userRoot);
+      if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw new RequestError(t('技能目录路径无效'));
+
+      const dir = join(this.userRoot, id);
+      const dirInfo = await lstat(dir).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return undefined;
+        throw err;
+      });
+      if (!dirInfo) await mkdir(dir);
+      else if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) throw new RequestError(t('技能目录路径无效'));
+
+      const file = join(dir, 'SKILL.md');
+      const fileInfo = await lstat(file).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return undefined;
+        throw err;
+      });
+      if (fileInfo && (fileInfo.isSymbolicLink() || !fileInfo.isFile())) throw new RequestError(t('技能文件路径无效'));
+
+      const tmp = join(dir, `.SKILL.${nanoid(6)}.tmp`);
+      try {
+        await writeFile(tmp, markdown, 'utf8');
+        await rename(tmp, file);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => {});
+        throw err;
+      }
+
+      this.cache = undefined;
+      this.vectorCache = undefined;
+      return (await this.get(id))!;
+    });
+  }
+
+  async remove(id: string): Promise<boolean> {
+    return this.serializeWrite(async () => {
+      if (!ID.test(id)) throw new RequestError(t('技能 ID 只能用小写字母、数字和连字符（最长 64 字符）'));
+      const current = await this.discover();
+      if (current.some((s) => s.id === id && s.source === 'builtin')) {
+        throw new RequestError(t('内置技能不能删除'));
+      }
+      const rootInfo = await lstat(this.userRoot).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return undefined;
+        throw err;
+      });
+      if (!rootInfo) return false;
+      if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw new RequestError(t('技能目录路径无效'));
+
+      const dir = join(this.userRoot, id);
+      const dirInfo = await lstat(dir).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return undefined;
+        throw err;
+      });
+      if (!dirInfo) return false;
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) throw new RequestError(t('技能目录路径无效'));
+
+      await rm(dir, { recursive: true, force: false });
+      this.cache = undefined;
+      this.vectorCache = undefined;
+      return true;
+    });
   }
 
   async readDetailed(id: string, resource?: string, section?: string): Promise<{ text: string; summary: string; skillId?: string }> {

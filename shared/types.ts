@@ -974,6 +974,18 @@ export interface AgentSkillInfo {
   source: 'builtin' | 'user';
   tools: string[];
 }
+
+export interface AgentSkillDetail extends AgentSkillInfo {
+  instructions: string;
+}
+
+export interface AgentSkillInput {
+  name: string;
+  description: string;
+  triggers?: string[];
+  tools?: string[];
+  instructions: string;
+}
 export interface AgentExperience {
   id: string;
   projectId: string;

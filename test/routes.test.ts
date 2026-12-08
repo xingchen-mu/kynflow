@@ -95,6 +95,44 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     assert.equal((await request('/api/settings', 'PUT', { modelSource: 'custom', modelEndpoint: '' })).status, 400);
   });
 
+  await t.test('skills library HTTP CRUD reads builtins, persists user skills, and validates send skills', async () => {
+    const builtin = await request('/api/agent/skills/product-photography');
+    assert.equal(builtin.status, 200);
+    const builtinDetail = await builtin.json();
+    assert.equal(builtinDetail.source, 'builtin');
+    assert.ok(builtinDetail.instructions.trim().length > 0);
+    assert.equal((await request('/api/agent/skills/no-such-skill')).status, 404);
+    assert.equal((await request('/api/agent/skills/Bad_Id')).status, 400);
+
+    assert.equal((await request('/api/agent/skills/product-photography', 'PUT', { name: 'X', description: 'Y', instructions: 'Z' })).status, 400);
+    assert.equal((await request('/api/agent/skills/product-photography', 'DELETE')).status, 400);
+
+    const createdRes = await request('/api/agent/skills/my-custom-skill', 'PUT', {
+      name: '我的定制摄影',
+      description: '定制白底和倒影规则',
+      triggers: ['定制摄影', '白底倒影'],
+      instructions: '# 规则\n保持自然倒影。',
+    });
+    assert.equal(createdRes.status, 200);
+    const created = await createdRes.json();
+    assert.equal(created.source, 'user');
+    assert.equal(created.name, '我的定制摄影');
+
+    const disk = await readFile(join(dataDir, 'skills', 'my-custom-skill', 'SKILL.md'), 'utf8');
+    assert.match(disk, /name: 我的定制摄影/);
+    const listed = await (await request('/api/agent/skills')).json();
+    assert.ok(listed.some((s: { id: string; source: string }) => s.id === 'my-custom-skill' && s.source === 'user'));
+
+    const fetched = await (await request('/api/agent/skills/my-custom-skill')).json();
+    assert.equal(fetched.instructions, '# 规则\n保持自然倒影。');
+
+    assert.equal((await request('/api/agent/skills/my-custom-skill', 'DELETE')).status, 200);
+    assert.equal((await request('/api/agent/skills/my-custom-skill')).status, 404);
+    assert.equal((await request('/api/agent/skills/my-custom-skill', 'DELETE')).status, 404);
+
+    assert.equal((await request('/api/agent/board00001', 'POST', { text: 'hi', skills: 'not-an-array' })).status, 400);
+  });
+
   await t.test('procedural feedback is local-only, board-scoped and validated without a model key', async () => {
     const project = await (await request('/api/projects', 'POST', { name: 'experience feedback' })).json() as Project;
     assert.deepEqual(await (await request(`/api/agent/${project.id}/experiences`)).json(), []);
