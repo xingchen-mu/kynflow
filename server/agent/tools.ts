@@ -126,6 +126,8 @@ export interface CanvasTool<A = Record<string, unknown>> {
   vision?: boolean;
   /** Changes nothing (outside agents may run these without asking). */
   readOnly?: boolean;
+  /** Pure read-only tool with no session, card, or persistent file side effects; safe to run concurrently. */
+  parallelSafe?: boolean;
   /** Cancels or removes things. */
   destructive?: boolean;
   /** What a call is doing, from its arguments. */
@@ -467,6 +469,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ ids?: string[] }>({
       name: 'read_board',
       readOnly: true,
+      parallelSafe: true,
       label: msg('读取画布'),
       description:
         '列出画布上的节点：id、图片还是视频、名称、尺寸或生成状态、由哪些节点生成、提示词，以及在画布上的位置（左上角坐标，x 向右、y 向下）和显示大小。传 ids 时只看这些节点，给出完整提示词和生成参数。',
@@ -495,6 +498,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ name: string; section?: string }>({
       name: 'read_guide',
       readOnly: true,
+      parallelSafe: true,
       label: msg('读手册'),
       description:
         '读做某类作品的手册：步骤、规则、自查清单和例子。开始做之前先读全文（不传 section）；之后哪一步的规则记不清了，就只重读那一节，不要凭印象做。现有的手册：' +
@@ -527,6 +531,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ ids: string[] }>({
       name: 'view_images',
       readOnly: true,
+      parallelSafe: true,
       label: msg('查看图片'),
       vision: true,
       description: '查看画布上的图片节点（一次最多 4 张），用来检查生成质量或看懂参考图。视频看不了，可以看它的首帧或参考图。',
@@ -559,6 +564,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ id: string; count?: number; start?: number; end?: number }>({
       name: 'view_video_frames',
       readOnly: true,
+      parallelSafe: true,
       vision: true,
       label: msg('看视频画面'),
       description:
@@ -712,6 +718,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ capability?: string; needs?: 'image' | 'video' | 'mask'; image_count?: number; video_count?: number; aspect?: string }>({
       name: 'list_workflows',
       readOnly: true,
+      parallelSafe: true,
       label: msg('查看工作流'),
       description:
         '列出能用的工作流：id、能力（文生图 / 图生图编辑 / 局部重绘 / 放大 / 抠图 / 文生视频 / 图生视频 / 视频编辑）、约束、成本耗时、输入和参数。' +
@@ -1150,6 +1157,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ ids: string[] }>({
       name: 'review_items',
       readOnly: true,
+      parallelSafe: true,
       label: msg('审片'),
       vision: true,
       description:
@@ -1279,6 +1287,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
     tool<{ ids: string[] }>({
       name: 'inspect_clips',
       readOnly: true,
+      parallelSafe: true,
       label: msg('听声音'),
       description:
         '查看视频节点的时长，以及哪几秒有明显的声音（生成的镜头里通常就是台词；环境声很轻，不算）。剪辑前用它决定每段裁到哪里：台词常常在镜头后半段才说，别按分镜秒数直接裁掉。',
@@ -2159,6 +2168,7 @@ function panelTools(): CanvasTool[] {
     }>({
       name: 'search_memory',
       readOnly: true,
+      parallelSafe: true,
       label: msg('检索记忆'),
       description:
         '在记忆里找东西：按关键词、按挂在哪个设定条目下、按作用域。提示词里只有设定条目的索引，细节和挂在上面的事实要用这个工具或 read_memory 读。' +
