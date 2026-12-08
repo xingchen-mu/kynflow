@@ -1,6 +1,13 @@
 .github/
+.env.example
+AGENTS.md
+CONTRIBUTING.md
 build/
 demo/
 desktop/
-docs/media/
+docs/
+public/brand/kynflow-logo-*.png
+public/brand/kynflow-symbol.png
+scripts/
 site/
+test/

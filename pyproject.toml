@@ -1,13 +1,20 @@
 [project]
 name = "kynflow"
-version = "0.2.0"
+version = "0.2.1"
 description = "An agent-driven infinite canvas for generating, editing and animating images inside ComfyUI."
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
+classifiers = [
+  "Operating System :: OS Independent",
+]
 
 [project.urls]
+Homepage = "https://xingchen-mu.github.io/kynflow/"
 Repository = "https://github.com/xingchen-mu/kynflow"
+Documentation = "https://github.com/xingchen-mu/kynflow#readme"
+Issues = "https://github.com/xingchen-mu/kynflow/issues"
 
 [tool.comfy]
-DisplayName = "Kynflow"
 PublisherId = "wait"
+DisplayName = "Kynflow"
+Icon = "https://raw.githubusercontent.com/xingchen-mu/kynflow/main/public/brand/kynflow-icon.png"
