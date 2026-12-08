@@ -29,15 +29,23 @@ export function inspectTools(deps: CanvasDeps): CanvasTool[] {
   };
 
   return [
-    tool<{ ids?: string[] }>({
+    tool<{ ids?: string[]; kind?: 'image' | 'video' | 'text' | 'prompt'; group?: string; status?: 'all' | 'done' | 'running' | 'failed' | 'review_fail' }>({
       name: 'read_board',
       readOnly: true,
       parallelSafe: true,
       label: msg('读取画布'),
       description:
-        '列出画布上的节点：id、图片还是视频、名称、尺寸或生成状态、由哪些节点生成、提示词，以及在画布上的位置（左上角坐标，x 向右、y 向下）和显示大小。传 ids 时只看这些节点，给出完整提示词和生成参数。',
-      parameters: { type: 'object', properties: { ids: ids('只看这些节点（可选）') } },
-      describe: (a) => (a.ids?.length ? t('{n} 个节点', { n: a.ids.length }) : t('全部节点')),
+        '列出画布上的节点：id、图片还是视频、名称、尺寸或生成状态、由哪些节点生成、提示词，以及在画布上的位置（左上角坐标，x 向右、y 向下）和显示大小。传 ids 时只看这些节点，给出完整提示词和生成参数；也可按 kind / group / status 过滤大画布。',
+      parameters: {
+        type: 'object',
+        properties: {
+          ids: ids('只看这些节点（可选）'),
+          kind: { type: 'string', enum: ['image', 'video', 'text', 'prompt'], description: '按节点类型过滤（可选）' },
+          group: { type: 'string', description: '按分组名过滤（可选）' },
+          status: { type: 'string', enum: ['all', 'done', 'running', 'failed', 'review_fail'], description: '按状态过滤（可选）：done 已完成、running 生成中、failed 出错、review_fail 复核或视觉审查未过' },
+        },
+      },
+      describe: (a) => (a.ids?.length ? t('{n} 个节点', { n: a.ids.length }) : a.group ? a.group : t('全部节点')),
       async run(args, ctx) {
         const p = await readBoard(deps, ctx.projectId);
         if (args.ids?.length) {
@@ -48,12 +56,35 @@ export function inspectTools(deps: CanvasDeps): CanvasTool[] {
             items: items.map((i) => i.id),
           };
         }
-        const shown = p.items.slice(-MAX_LISTED);
+        let filtered = p.items;
+        const filters: string[] = [];
+        if (args.kind) {
+          filtered = filtered.filter((i) => i.kind === args.kind);
+          filters.push(`kind=${args.kind}`);
+        }
+        if (args.group?.trim()) {
+          const g = args.group.trim();
+          filtered = filtered.filter((i) => i.group === g);
+          filters.push(`group=${g}`);
+        }
+        if (args.status && args.status !== 'all') {
+          filtered = filtered.filter((i) => {
+            const st = stateOf(deps, i);
+            if (args.status === 'done') return st.done;
+            if (args.status === 'running') return !st.done && !i.error;
+            if (args.status === 'failed') return Boolean(i.error);
+            if (args.status === 'review_fail') return i.review?.verdict === 'fail' || i.critic?.verdict === 'fail';
+            return true;
+          });
+          filters.push(`status=${args.status}`);
+        }
+        const shown = filtered.slice(-MAX_LISTED);
         const lines = shown.map((i) => `- ${describeItem(deps, i)}${placed(i)}`);
-        const more = p.items.length > shown.length ? `\n（只列出了最新的 ${shown.length} 个）` : '';
+        const more = filtered.length > shown.length ? `\n（只列出了最新的 ${shown.length} 个）` : '';
+        const filterLabel = filters.length ? `（筛选：${filters.join('，')}，命中 ${filtered.length} 个）` : '';
         return {
-          text: p.items.length ? `画布「${p.name}」共 ${p.items.length} 个节点：\n${lines.join('\n')}${more}` : `画布「${p.name}」是空的`,
-          summary: t('{n} 个节点', { n: p.items.length }),
+          text: filtered.length ? `画布「${p.name}」共 ${p.items.length} 个节点${filterLabel}：\n${lines.join('\n')}${more}` : `画布「${p.name}」${filters.length ? `在筛选 ${filters.join('，')} 下没有节点` : '是空的'}`,
+          summary: t('{n} 个节点', { n: filtered.length }),
         };
       },
     }),
@@ -322,6 +353,78 @@ export function inspectTools(deps: CanvasDeps): CanvasTool[] {
           lines.push(`\`${items[i].id}\`${items[i].name ? ` ${items[i].name}` : ''}：${info.duration.toFixed(2)} 秒；${sound}`);
         }
         return { text: lines.join('\n'), summary: t('{n} 段', { n: items.length }), items: items.map((i) => i.id) };
+      },
+    }),
+    tool<{ ids: string[]; focus: string; count?: number; start?: number; end?: number }>({
+      name: 'analyze_media',
+      readOnly: true,
+      parallelSafe: true,
+      vision: true,
+      label: msg('分析画面'),
+      description:
+        '在隔离的视觉子上下文里分析多张图片或参考视频（最多 8 个节点），只把结构化中文分析摘要返回主对话，不把原始图片塞进主窗口。适合爆款复刻拉片、长视频逐秒拆解和大批参考图分析。',
+      parameters: {
+        type: 'object',
+        properties: {
+          ids: { ...ids('要分析的图片或视频节点 id', 8), minItems: 1 },
+          focus: { type: 'string', maxLength: 1000, description: '想重点看什么（如：逐秒镜头拆解、角色服装配色、人物站位与光影）' },
+          count: { type: 'number', minimum: 2, maximum: 12, description: '视频抽帧数，默认 8' },
+          start: { type: 'number', minimum: 0, description: '视频只看这一段：起始秒数（可选）' },
+          end: { type: 'number', minimum: 0, description: '视频只看这一段：结束秒数（可选）' },
+        },
+        required: ['ids', 'focus'],
+      },
+      describe: (a) => t('{n} 个', { n: a.ids?.length ?? 0 }),
+      async run(args, ctx) {
+        if (!ctx.harness?.analyzeMedia) {
+          throw new Error(t('隔离画面分析需要内置助手运行时；请改用 view_images 或 view_video_frames'));
+        }
+        const focus = String(args.focus ?? '').trim();
+        if (!focus) throw new Error(t('请说明分析重点'));
+        const p = await readBoard(deps, ctx.projectId);
+        const items = findItems(p, args.ids.slice(0, 8));
+        const images: { data: string; mimeType: string }[] = [];
+        const notes: string[] = [];
+        const stillTiles: Tile[] = [];
+        for (const item of items) {
+          const state = stateOf(deps, item);
+          const stored = state.done ? deps.assets.get(state.media.id) : undefined;
+          if (!state.done || !stored) {
+            notes.push(`- \`${item.id}\`：${state.done ? '文件不见了' : state.text}`);
+            continue;
+          }
+          const path = deps.assets.path(stored);
+          if (stored.kind === 'video') {
+            const info = await probe(path, ctx.signal);
+            const count = Math.max(2, Math.min(12, Math.round(args.count ?? 8)));
+            const last = Math.max(0, info.duration - 0.05);
+            const from = Math.max(0, Math.min(args.start ?? 0, last));
+            const to = Math.min(last, Math.max(from, args.end ?? last));
+            const at = Array.from({ length: count }, (_, i) => Math.round((from + ((to - from) * i) / (count - 1)) * 100) / 100);
+            const tiles = await Promise.all(at.map(async (sec) => ({ image: await videoFrame(path, sec, ctx.signal), label: `${sec.toFixed(1)}s` })));
+            const sheet = await contactSheet(tiles, count > 6 ? 4 : 3);
+            images.push({ data: sheet.toString('base64'), mimeType: 'image/jpeg' });
+            const spans = info.hasAudio ? await soundSpans(path, info.duration, -28, ctx.signal) : [];
+            const audio = !info.hasAudio ? '无音轨' : spans.length ? `明显人声/声音段：${spans.map((s) => `${s.start.toFixed(2)}–${s.end.toFixed(2)}s`).join('、')}` : '仅轻环境声';
+            notes.push(`- 视频 \`${item.id}\`（${item.name || '未命名'}）：${info.duration.toFixed(2)}s，${info.width}×${info.height}，抽帧 ${at.map((s) => `${s.toFixed(1)}s`).join('、')}；${audio}`);
+          } else if (stored.kind === 'image' && VIEWABLE.has(stored.mime)) {
+            stillTiles.push({ image: path, label: item.name || item.id });
+            notes.push(`- 图片 \`${item.id}\`（${item.name || '未命名'}）：${stored.width}×${stored.height}`);
+          } else {
+            notes.push(`- \`${item.id}\`：暂不支持分析类型 ${stored.kind}`);
+          }
+        }
+        for (const group of chunk(stillTiles, 4)) {
+          images.push({ data: (await contactSheet(group, 2)).toString('base64'), mimeType: 'image/jpeg' });
+        }
+        if (!images.length) throw new Error(t('没有可分析的已完成图片或视频'));
+        const prompt = `分析重点：${focus}\n\n素材元数据：\n${notes.join('\n')}`;
+        const analysis = await ctx.harness.analyzeMedia({ prompt, images }, ctx.signal);
+        return {
+          text: `${analysis}\n\n[以上由隔离视觉子上下文提取，未把原图留在主对话中]`,
+          summary: t('已分析 {n} 个', { n: items.length }),
+          items: items.map((i) => i.id),
+        };
       },
     }),
   ];

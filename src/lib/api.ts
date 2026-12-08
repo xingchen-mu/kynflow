@@ -18,6 +18,7 @@ import type {
   AssetInfo,
   Capabilities,
   CustomWorkflow,
+  DreamResult,
   MemoryPromotion,
   ModelDownloadJob,
   ModelInstallInfo,
@@ -211,6 +212,8 @@ const realApi = {
   clearAgent: (projectId: string) => request<{ ok: true }>(`/api/agent/${projectId}`, { method: 'DELETE' }),
   /** Condenses the conversation before the last message now; `focus`: what to keep in particular. */
   condenseAgent: (projectId: string, focus: string) => request<{ ok: true }>(`/api/agent/${projectId}/condense`, json('POST', { focus })),
+  handoffAgent: (projectId: string, nextStage?: string) =>
+    request<{ ok: true; dreamed: boolean; archivedCount: number }>(`/api/agent/${projectId}/handoff`, json('POST', { ...(nextStage ? { nextStage } : {}) })),
   /** Answers a question card; the answer goes to the assistant as the user's message. */
   answerAgent: (projectId: string, id: string, answer: string) => request<{ ok: true }>(`/api/agent/${projectId}/answer`, json('POST', { id, answer })),
   setAgentPlan: (projectId: string, on: boolean) => request<{ ok: true }>(`/api/agent/${projectId}/plan`, json('POST', { on })),
@@ -228,6 +231,7 @@ const realApi = {
     request<AgentMemory>(`/api/agent/${projectId}/memory`, json('PUT', { scope, memory })),
   /** Board settings several boards of the series share, which the series memory does not have yet. */
   memoryPromotions: (projectId: string) => request<MemoryPromotion[]>(`/api/agent/${projectId}/memory/promotions`),
+  dreamAgentMemory: (projectId: string) => request<DreamResult>(`/api/agent/${projectId}/memory/dream`, { method: 'POST' }),
   saveAgentCommands: (commands: AgentCommand[]) => request<AgentCommand[]>('/api/agent/commands', json('PUT', commands)),
   /** What this page shows, for outside agents (MCP) to act on "the selected items". */
   presence: (body: { projectId: string; selection: string[]; view: { x: number; y: number } }) =>

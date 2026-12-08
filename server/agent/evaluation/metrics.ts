@@ -107,3 +107,34 @@ export function compareBenchmark(results: BenchmarkResult[]) {
   });
   return { pairedCases: pairs.length, improved: pairs.filter((pair) => !pair.before && pair.after).length, regressed: pairs.filter((pair) => pair.before && !pair.after).length, unchanged: pairs.filter((pair) => pair.before === pair.after).length, pairs };
 }
+
+/** Multi-trial reliability metrics (`pass@k` capability ceiling vs `pass^k` production consistency). */
+export function trialReliability(runs: BenchmarkResult[]) {
+  const byCase = new Map<string, BenchmarkResult[]>();
+  for (const run of runs) {
+    byCase.set(run.id, [...(byCase.get(run.id) ?? []), run]);
+  }
+  const perCase = [...byCase].map(([id, trials]) => {
+    const assessed = trials.filter((r) => r.status !== 'blocked');
+    const passed = assessed.filter((r) => r.passed).length;
+    return {
+      id,
+      dimension: trials[0].dimension,
+      trials: trials.length,
+      assessed: assessed.length,
+      passed,
+      passAtK: passed >= 1,
+      passAllK: assessed.length > 0 && passed === assessed.length,
+      flaky: passed > 0 && passed < assessed.length,
+    };
+  });
+  const assessedCases = perCase.filter((c) => c.assessed > 0);
+  return {
+    cases: perCase.length,
+    assessedCases: assessedCases.length,
+    passAtKRate: assessedCases.length ? assessedCases.filter((c) => c.passAtK).length / assessedCases.length : null,
+    passAllKRate: assessedCases.length ? assessedCases.filter((c) => c.passAllK).length / assessedCases.length : null,
+    flakyCases: perCase.filter((c) => c.flaky).map((c) => c.id),
+    perCase,
+  };
+}

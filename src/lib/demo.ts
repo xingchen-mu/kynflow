@@ -13,6 +13,7 @@ import type {
   Capabilities,
   CanvasItem,
   CustomWorkflow,
+  DreamResult,
   ModelDownloadJob,
   ModelInstallInfo,
   PresetInfo,
@@ -308,6 +309,9 @@ export const demoApi = {
   async condenseAgent(): Promise<never> {
     throw offline();
   },
+  async handoffAgent(): Promise<never> {
+    throw offline();
+  },
   async answerAgent(): Promise<never> {
     throw offline();
   },
@@ -341,6 +345,9 @@ export const demoApi = {
   },
   async memoryPromotions() {
     return [];
+  },
+  async dreamAgentMemory(): Promise<DreamResult> {
+    return { ran: false, reason: 'demo', memoryDone: [], memoryRefused: [], entityDone: [], entityRefused: [], experiencesRefined: 0, promotionsSuggested: 0, at: Date.now() };
   },
   async saveAgentCommands() {
     return [];

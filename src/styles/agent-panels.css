@@ -470,6 +470,24 @@
   color: var(--text-2);
 }
 
+.mem-wiki {
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mem-wiki summary {
+  cursor: pointer;
+  color: var(--text-3);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.mem-wiki summary:hover {
+  color: var(--text-2);
+}
+
 .mem-old {
   margin-top: 8px;
   opacity: 0.72;

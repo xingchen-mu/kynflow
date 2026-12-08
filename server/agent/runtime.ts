@@ -2,31 +2,42 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nanoid } from 'nanoid';
 import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
-import { type AssistantMessage, type ImageContent, type TextContent, type UserMessage } from '@earendil-works/pi-ai';
-import type {
-  AgentCommand,
-  AgentContext,
-  AgentEntry,
-  AgentEventData,
-  AgentExperience,
-  AgentMemories,
-  AgentMemory,
-  AgentSessionList,
-  AgentSkillDetail,
-  AgentStatus,
-  AgentTaskGraph,
-  AgentTraceEvent,
-  AgentView,
-  CanvasItem,
-  MemoryPromotion,
-  MemoryScope,
-  Task,
+import {
+  type AssistantMessage,
+  type ImageContent,
+  type TextContent,
+  type UserMessage,
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  normalizeContext,
+} from '@earendil-works/pi-ai';
+import {
+  type AgentCommand,
+  type AgentContext,
+  type AgentEntry,
+  type AgentEventData,
+  type AgentExperience,
+  type AgentMemories,
+  type AgentMemory,
+  type AgentSessionList,
+  type AgentSkillDetail,
+  type AgentStatus,
+  type AgentTaskGraph,
+  type AgentTraceEvent,
+  type AgentView,
+  type CanvasItem,
+  type DreamResult,
+  type MemoryPromotion,
+  type MemoryScope,
+  type Task,
+  memorySimilarity,
 } from '../../shared/types.ts';
 import { config } from '../config.ts';
 import { serverLang, t } from '../i18n.ts';
 import { type SettingsStore } from '../settings.ts';
 import { RequestError } from '../workflows/index.ts';
 import { type CanvasDeps, ResultWriter, readBoard } from './board.ts';
+import { DreamRunner } from './dreaming.ts';
 import { createEmbedder } from './embeddings.ts';
 import { ExperienceStore } from './experience.ts';
 import { harnessTools } from './harness-tools.ts';
@@ -40,7 +51,7 @@ import { AgentTraceRecorder } from './trace/recorder.ts';
 import { traceError, traceValue } from './trace/redact.ts';
 import { AgentTraceStore } from './trace/store.ts';
 import { validationSignature } from './verification.ts';
-import { type CompactionDeps, condenseSession, manageSessionContext } from './runtime/compaction.ts';
+import { type CompactionDeps, condenseSession, handoffSession, manageSessionContext } from './runtime/compaction.ts';
 import { appendHarnessContext, buildBoardContext, buildHarnessContext, buildSystemPrompt } from './runtime/context-assembly.ts';
 import { AgentTaskEvents } from './runtime/events.ts';
 import {
@@ -89,6 +100,20 @@ export {
   readMemoryUpdates,
 } from './runtime/messages.ts';
 
+const PLAN_MODE_EXTRA_TOOLS = new Set([
+  'update_task_graph',
+  'remember',
+  'remember_entity',
+  'present_plan',
+  'ask_user',
+  'update_todos',
+]);
+
+/** Whether a tool schema should be exposed to the model while plan mode is active. */
+export function isPlanModeTool(tool: Pick<CanvasTool, 'name' | 'readOnly'>): boolean {
+  return Boolean(tool.readOnly) || PLAN_MODE_EXTRA_TOOLS.has(tool.name);
+}
+
 /** Lets the canvas agent run on any pi-ai model; one conversation per board. */
 export class AgentHub {
   private readonly dir = join(config.dataDir, 'agent');
@@ -113,6 +138,8 @@ export class AgentHub {
   private readonly submissions = new AgentSubmissions();
   private readonly runLimits: RunLimits;
   private readonly sessionGenerationLimit: number;
+  private readonly autoDream: boolean;
+  private readonly dreamer: DreamRunner;
 
   /** Whether the assistant can run, with the reason in the server's current language. */
   get status(): AgentStatus {
@@ -154,6 +181,17 @@ export class AgentHub {
       : baseTools;
     this.labels = new Map(this.tools.map((t) => [t.name, t]));
     this.modelRuntime = new ModelRuntime(opts, settings);
+    this.autoDream = opts.autoDream ?? !opts.models;
+    this.dreamer = new DreamRunner({
+      dir: this.dir,
+      canvasDeps: deps,
+      modelRuntime: this.modelRuntime,
+      memory: this.memory,
+      experience: this.experience,
+      traceStore: this.traceStore,
+      seriesOf: (projectId) => this.seriesOf(projectId),
+      onMemoryChanged: (projectId) => this.noteMemoryChange(projectId),
+    });
     this.watches = new WatchManager({
       deps,
       store: this.store,
@@ -316,6 +354,7 @@ export class AgentHub {
     try {
       const trace = await this.traceStore.feedback(projectId, runId, feedback);
       await this.experience.confirmRun(projectId, runId, trace.outcome.userFeedback!);
+      if (this.autoDream && this.opts.profile !== 'baseline') this.dreamer.schedule(projectId);
       return trace;
     } catch {
       throw new RequestError(t('请求格式错误'));
@@ -532,11 +571,26 @@ export class AgentHub {
     if (!seriesId) return [];
     const [summaries, series] = await Promise.all([this.deps.projects.list(), this.memory.read('series', seriesId)]);
     const members = summaries.filter((p) => p.seriesId === seriesId);
-    if (members.length < 2) return [];
-    const boards = await Promise.all(
-      members.map(async (p) => ({ id: p.id, name: p.name, memory: await this.memory.read('board', p.id) })),
-    );
-    return memoryPromotions(series, boards);
+    const boards = members.length >= 2
+      ? await Promise.all(
+          members.map(async (p) => ({ id: p.id, name: p.name, memory: await this.memory.read('board', p.id) })),
+        )
+      : [];
+    const ruleBased = members.length >= 2 ? memoryPromotions(series, boards).map((p) => ({ ...p, source: 'rule' as const })) : [];
+    const dreamBased = await this.dreamer.semanticPromotions(seriesId, series);
+    const merged: MemoryPromotion[] = [...ruleBased];
+    for (const candidate of dreamBased) {
+      if (merged.some((existing) => memorySimilarity(existing.text, candidate.text) >= 0.75)) continue;
+      merged.push(candidate);
+    }
+    return merged.slice(0, 20);
+  }
+
+  /** Manual or API-triggered offline memory dreaming pass (`source.kind = 'review'`). */
+  async dream(projectId: string): Promise<DreamResult> {
+    if (!ID.test(projectId) || !(await this.deps.projects.get(projectId))) throw new RequestError(t('画布不存在'));
+    if (!this.status.ready) throw new RequestError(this.status.reason ?? t('画布助手还没有配置好'));
+    return this.dreamer.run(projectId, { force: true });
   }
 
   /** The board moved to another series (or its shared memory changed): the next message carries the fresh block. */
@@ -679,7 +733,17 @@ export class AgentHub {
       streamFn: (model, context, options) => {
         this.checkRunBudget(s);
         s.controller?.reserve('modelCalls');
-        return this.modelRuntime.models.streamSimple(model, context, {
+        const effectiveContext = s.plan
+          ? normalizeContext({
+              systemPrompt: getCurrentSystemPrompt(context.messages),
+              messages: context.messages.filter((m) => m.role !== 'system'),
+              tools: getCurrentTools(context.messages).filter((tool) => {
+                const def = this.labels.get(tool.name);
+                return !def || isPlanModeTool(def);
+              }),
+            })
+          : context;
+        return this.modelRuntime.models.streamSimple(model, effectiveContext, {
           ...options,
           signal: AbortSignal.any([...(options?.signal ? [options.signal] : []), ...(s.controller ? [s.controller.signal] : [])]),
           ...(this.runLimits.maxOutputTokens ? { maxTokens: Math.min(options?.maxTokens ?? Infinity, this.runLimits.maxOutputTokens) } : {}),
@@ -907,6 +971,9 @@ export class AgentHub {
       }
       s.running = false;
       this.emit({ projectId: s.projectId, running: false, usage: s.usage, execution: this.executionOf(s), ...(taskGraph ? { taskGraph } : {}) });
+      if (ok && aborted?.stopReason !== 'aborted' && aborted?.stopReason !== 'error' && this.autoDream && this.opts.profile !== 'baseline') {
+        this.dreamer.schedule(s.projectId);
+      }
     }
   }
 
@@ -925,6 +992,7 @@ export class AgentHub {
       seriesOf: (projectId) => this.seriesOf(projectId),
       memoryText: (projectId) => this.memoryText(projectId),
       promptFor: (s) => this.promptFor(s),
+      dream: (projectId) => this.dreamer.run(projectId, { force: true }),
       addUsage: (s, m) => this.addUsage(s, m),
       recordTrace: (s, event, runId) => this.recordTrace(s, event, runId),
       save: (s) => this.save(s),
@@ -938,6 +1006,11 @@ export class AgentHub {
 
   async condense(projectId: string, focus?: string) {
     return condenseSession(this.compactionDeps(), projectId, focus);
+  }
+
+  /** Stage-boundary lossless context reset with dreaming consolidation and structured handoff card. */
+  async handoff(projectId: string, nextStage?: string) {
+    return handoffSession(this.compactionDeps(), projectId, nextStage);
   }
 
   private addUsage(s: Session, m: AssistantMessage) {

@@ -36,6 +36,7 @@ export interface ToolContext {
     activateSkill(id: string): Promise<void>;
     validateTask(id: string): Promise<AgentValidationResult[]>;
     critique(request: CritiqueRequest, signal?: AbortSignal): Promise<VisualCritique>;
+    analyzeMedia?: (request: { prompt: string; images: { data: string; mimeType: string }[] }, signal?: AbortSignal) => Promise<string>;
   };
   workflowRanks?: (pool: WorkflowLike[]) => Promise<WorkflowRank[]>;
   /** Board point at the center of the user's view; new unlinked items go there. */

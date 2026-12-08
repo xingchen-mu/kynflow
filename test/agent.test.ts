@@ -2011,8 +2011,12 @@ test('harnessContext syncs taskGraph before matching skills and noteMemoryChange
   await projects.setSeries(board2.id, seriesA.id);
   const { MemoryStore } = await import('../server/agent/memory.ts');
   const memStore = new MemoryStore(join(config.dataDir, 'agent'));
-  await memStore.apply(board2.id, [{ action: 'add', scope: 'series', type: 'setting', text: '服装设定：红风衣' }], seriesA.id);
-  await memStore.apply(board2.id, [{ action: 'add', scope: 'series', type: 'setting', text: '服装设定：绿斗篷' }], seriesB.id);
+  await memStore.applyEntities(board2.id, [{ action: 'add', scope: 'series', kind: 'character', name: '主角A', summary: '造型参考' }], seriesA.id);
+  await memStore.applyEntities(board2.id, [{ action: 'add', scope: 'series', kind: 'character', name: '主角B', summary: '造型参考' }], seriesB.id);
+  const [entA] = (await memStore.read('series', seriesA.id)).entities;
+  const [entB] = (await memStore.read('series', seriesB.id)).entities;
+  await memStore.apply(board2.id, [{ action: 'add', scope: 'series', type: 'setting', text: '服装设定：红风衣', entityId: entA.id }], seriesA.id);
+  await memStore.apply(board2.id, [{ action: 'add', scope: 'series', type: 'setting', text: '服装设定：绿斗篷', entityId: entB.id }], seriesB.id);
   const seenTurnTails: string[] = [];
   let hubMem!: InstanceType<typeof AgentHub>;
   const { hub: hubSeries } = await hubWith(fakeTasks(), [

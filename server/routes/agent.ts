@@ -4,6 +4,7 @@ import { t } from '../i18n.ts';
 import type { Services } from '../services.ts';
 import { isLocal } from '../http/local.ts';
 import { detectExtensions } from '../agent/extensions.ts';
+import { exportTraceToEvalCase } from '../agent/evaluation/trace-export.ts';
 
 export function registerAgentRoutes(app: Hono, { agent, projects, series }: Pick<Services, 'agent' | 'projects' | 'series'>) {
   // The agent spends the owner's API credits: only this machine may use it, even with the canvas shared on the LAN.
@@ -35,6 +36,10 @@ export function registerAgentRoutes(app: Hono, { agent, projects, series }: Pick
   app.get('/api/agent/:projectId/traces/:runId', async (c) => {
     const trace = await agent.runTrace(c.req.param('projectId'), c.req.param('runId'));
     return trace ? c.json(trace) : c.json({ error: t('请求格式错误') }, 404);
+  });
+  app.get('/api/agent/:projectId/traces/:runId/eval-case', async (c) => {
+    const trace = await agent.runTrace(c.req.param('projectId'), c.req.param('runId'));
+    return trace ? c.json(exportTraceToEvalCase(trace)) : c.json({ error: t('请求格式错误') }, 404);
   });
   app.post('/api/agent/:projectId/traces/:runId/feedback', async (c) => c.json(await agent.traceFeedback(c.req.param('projectId'), c.req.param('runId'), await c.req.json())));
   app.get('/api/agent/:projectId/experiences', async (c) => c.json(await agent.experiences(c.req.param('projectId'))));
@@ -77,6 +82,10 @@ export function registerAgentRoutes(app: Hono, { agent, projects, series }: Pick
     await agent.condense(c.req.param('projectId'), typeof body.focus === 'string' ? body.focus : undefined);
     return c.json({ ok: true });
   });
+  app.post('/api/agent/:projectId/handoff', async (c) => {
+    const body = await c.req.json<{ nextStage?: unknown }>().catch(() => ({}) as { nextStage?: unknown });
+    return c.json(await agent.handoff(c.req.param('projectId'), typeof body.nextStage === 'string' ? body.nextStage : undefined));
+  });
   app.get('/api/agent/:projectId/memory', async (c) => {
     const projectId = c.req.param('projectId');
     const memories = await agent.memories(projectId);
@@ -93,6 +102,7 @@ export function registerAgentRoutes(app: Hono, { agent, projects, series }: Pick
     });
   });
   app.get('/api/agent/:projectId/memory/promotions', async (c) => c.json(await agent.promotionCandidates(c.req.param('projectId'))));
+  app.post('/api/agent/:projectId/memory/dream', async (c) => c.json(await agent.dream(c.req.param('projectId'))));
   app.put('/api/agent/:projectId/memory', async (c) => {
     const body = await c.req.json<{ scope?: unknown; memory?: unknown }>();
     if (body.scope !== 'series' && body.scope !== 'board' && body.scope !== 'user') throw new RequestError(t('请求格式错误'));

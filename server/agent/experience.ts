@@ -111,6 +111,27 @@ export class ExperienceStore {
     });
   }
 
+  /** Refines mechanical/agent-inferred experience entries during offline dreaming; never alters user-confirmed rows. */
+  async refine(projectId: string, updates: { id: string; task?: string; strategy: string }[]): Promise<number> {
+    if (!updates.length) return 0;
+    return this.mutate((entries) => {
+      let count = 0;
+      for (const u of updates) {
+        const entry = entries.find((e) => e.id === u.id && e.projectId === projectId);
+        if (!entry || entry.confirmation === 'user') continue;
+        const strategy = typeof u.strategy === 'string' ? u.strategy.trim() : '';
+        if (!strategy || strategy.length > 2000) continue;
+        const task = typeof u.task === 'string' && u.task.trim() && u.task.trim().length <= 1000 ? u.task.trim() : entry.task;
+        if (entry.strategy === strategy && entry.task === task) continue;
+        entry.strategy = strategy;
+        entry.task = task;
+        this.vectorCache?.vectors.delete(entry.id);
+        count++;
+      }
+      return count;
+    });
+  }
+
   private async entryVectors(entries: AgentExperience[]): Promise<Map<string, number[]> | undefined> {
     const embedder = this.embedder;
     if (!embedder || !entries.length) return undefined;
