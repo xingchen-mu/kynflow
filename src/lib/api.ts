@@ -169,6 +169,7 @@ const realApi = {
   deleteWorkflow: (id: string) => request<{ ok: true }>(`/api/workflows/${id}`, { method: 'DELETE' }),
 
   taskFeedback: (projectId: string, taskId: string, body: { sessionId: string; revision: number; criterionId: string; signature: string; verdict: 'pass' | 'fail'; note: string }) => request<AgentTaskGraph>(`/api/agent/${projectId}/tasks/${taskId}/feedback`, json('POST', body)),
+  agentTaskGraph: (projectId: string) => request<AgentTaskGraph>(`/api/agent/${projectId}/task-graph`),
   agentExperiences: (projectId: string) => request<AgentExperience[]>(`/api/agent/${projectId}/experiences`),
   confirmAgentExperience: (projectId: string, id: string, outcome: 'success' | 'failure') =>
     request<AgentExperience>(`/api/agent/${projectId}/experiences/${encodeURIComponent(id)}/confirm`, json('POST', { outcome })),

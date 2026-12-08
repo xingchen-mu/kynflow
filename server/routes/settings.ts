@@ -8,7 +8,8 @@ import { RequestError } from '../workflows/index.ts';
 import { t } from '../i18n.ts';
 import type { Services } from '../services.ts';
 
-function normalizeHttpUrl(raw: string): string {
+function normalizeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') throw new RequestError(t('地址格式不对：{message}', { message: t('只支持 http / https 地址') }));
   const input = raw.trim();
   if (!input) return '';
   try {
@@ -47,7 +48,7 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       commercialOnly?: boolean;
       language?: unknown;
       agentModel?: string;
-      agentBaseUrl?: string;
+      agentBaseUrl?: unknown;
       agentApiKey?: string;
       clearAgentApiKey?: boolean;
       agentThinking?: string;
@@ -56,7 +57,7 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       agentContextWindow?: number | null;
       agentReasoning?: boolean;
       agentEmbeddingModel?: string;
-      agentEmbeddingBaseUrl?: string;
+      agentEmbeddingBaseUrl?: unknown;
       agentEmbeddingApiKey?: string;
       clearAgentEmbeddingApiKey?: boolean;
       modelSource?: unknown;
@@ -131,11 +132,11 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       };
       const before = model();
       await settings.saveAgentConfig({
-        model: body.agentModel,
+        model: typeof body.agentModel === 'string' ? body.agentModel : undefined,
         baseUrl,
-        apiKey: body.agentApiKey,
-        clearApiKey: body.clearAgentApiKey,
-        thinking: body.agentThinking,
+        apiKey: typeof body.agentApiKey === 'string' ? body.agentApiKey : undefined,
+        clearApiKey: body.clearAgentApiKey === true,
+        thinking: typeof body.agentThinking === 'string' ? body.agentThinking : undefined,
         approvalMode: APPROVAL_MODES.includes(body.agentApprovalMode as ApprovalMode) ? body.agentApprovalMode : undefined,
         contextWindow: body.agentContextWindow,
         reasoning: typeof body.agentReasoning === 'boolean' ? body.agentReasoning : undefined,

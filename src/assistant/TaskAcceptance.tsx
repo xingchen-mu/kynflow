@@ -48,6 +48,12 @@ function focusOutputs(ids: string[]) {
   ensureVisible(bounds);
 }
 
+function currentUserValidation(task: AgentTask, criterionId: string) {
+  const signature = task.reviewSignatures?.[criterionId];
+  if (!signature) return undefined;
+  return task.userValidation?.find((v) => v.criterionId === criterionId && v.signature === signature);
+}
+
 /** Task DAG progress plus local human acceptance feedback, folded once all tasks are complete. */
 export function TaskAcceptance({
   graph,
@@ -76,9 +82,7 @@ export function TaskAcceptance({
       (sum, task) =>
         sum +
         task.acceptanceCriteria.filter(
-          (c) =>
-            c.validator?.kind === 'user' &&
-            !task.userValidation?.some((v) => v.criterionId === c.id && (!task.reviewSignatures?.[c.id] || v.signature === task.reviewSignatures[c.id])),
+          (c) => c.validator?.kind === 'user' && Boolean(task.reviewSignatures?.[c.id]) && !currentUserValidation(task, c.id),
         ).length,
       0,
     );
@@ -101,6 +105,7 @@ export function TaskAcceptance({
       toast(t('反馈已记录，发送消息继续'));
     } catch (error) {
       toast((error as Error).message, 'error');
+      void api.agentTaskGraph(projectId).then(changed).catch(() => {});
     } finally {
       setPendingKey(null);
     }
@@ -140,7 +145,11 @@ export function TaskAcceptance({
                 {task.acceptanceCriteria.map((criterion) => {
                   const key = `${task.id}:${criterion.id}`;
                   const userCheck = criterion.validator?.kind === 'user';
-                  const validation = (userCheck ? task.userValidation : task.validation)?.find((v) => v.criterionId === criterion.id);
+                  const validation = userCheck
+                    ? currentUserValidation(task, criterion.id)
+                    : task.invalidated
+                      ? undefined
+                      : task.validation?.find((v) => v.criterionId === criterion.id);
                   const signature = task.reviewSignatures?.[criterion.id];
                   const tag = criterion.dimension
                     ? `${dimensionLabel(criterion.dimension)} ≥ ${criterion.threshold ?? 80}`

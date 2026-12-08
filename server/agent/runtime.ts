@@ -231,6 +231,7 @@ interface Session {
   /** The user edited the memory since the model last read it: the next message carries it. */
   memoryNotice?: boolean;
   harnessMemoryCache?: { key: string; hits: MemoryHit[] };
+  lastTaskGraphJson?: string;
 }
 
 /** A batch the agent asked to hear about when it finishes (kept on disk, so a restart does not lose it). */
@@ -778,6 +779,15 @@ export class AgentHub {
     return graph;
   }
 
+  private emitTaskGraph(s: Session, items: CanvasItem[], onlyIfChanged = false): AgentTaskGraph {
+    const graph = this.reviewGraph(s, items);
+    const key = JSON.stringify(graph);
+    if (onlyIfChanged && key === s.lastTaskGraphJson) return graph;
+    s.lastTaskGraphJson = key;
+    this.emit({ projectId: s.projectId, taskGraph: graph, execution: this.executionOf(s) });
+    return graph;
+  }
+
   async trace(projectId: string) {
     const s = await this.session(projectId);
     return { version: 1, projectId, sessionId: s.sessionId, model: this.state.model, truncated: s.traceDropped > 0, dropped: s.traceDropped, events: structuredClone(s.trace) };
@@ -849,9 +859,7 @@ export class AgentHub {
     s.taskGraph.revision++;
     s.taskGraph = reconcileTaskGraph(s.taskGraph, board.items);
     await this.save(s);
-    const graph = this.reviewGraph(s, board.items);
-    this.emit({ projectId, taskGraph: graph, execution: this.executionOf(s) });
-    return graph;
+    return this.emitTaskGraph(s, board.items);
   }
 
   /** How full the context was at the last request, against the size at which it is condensed. */
@@ -1086,7 +1094,9 @@ export class AgentHub {
     s.activeSkills = point.activeSkills ?? [];
     s.activeSkillsScope = point.activeSkillsScope;
     await this.save(s);
-    this.emit({ projectId, todos: s.todos, taskGraph: this.reviewGraph(s, restored.items), execution: this.executionOf(s), context: this.contextOf(s) });
+    const taskGraph = this.reviewGraph(s, restored.items);
+    s.lastTaskGraphJson = JSON.stringify(taskGraph);
+    this.emit({ projectId, todos: s.todos, taskGraph, execution: this.executionOf(s), context: this.contextOf(s) });
     return { text };
   }
 
@@ -1152,6 +1162,13 @@ export class AgentHub {
         s.harnessMemoryCache = undefined;
       }
     }
+  }
+
+  /** Refreshes live task graph state and review signatures after external board edits. */
+  noteBoardChange(projectId: string) {
+    const s = this.live.get(projectId);
+    if (!s || !s.taskGraph.tasks.length) return;
+    void this.syncGraph(s, true).catch((err) => console.error('agent: could not sync task graph after board change', err));
   }
 
   /** The user's edit in the memory page; the assistant reads it with their next message. */
@@ -1390,6 +1407,7 @@ export class AgentHub {
     s.checkpoints = {};
     s.contextStale = false;
     s.harnessMemoryCache = undefined;
+    s.lastTaskGraphJson = undefined;
     s.autoRuns = 0;
     s.calls = [];
   }
@@ -1640,7 +1658,7 @@ export class AgentHub {
           const next = changeTaskGraph(s.taskGraph, action, board.items, this.opts.enhancement === 'legacy', validation);
           s.taskGraph = next;
           await this.save(s);
-          this.emit({ projectId: s.projectId, taskGraph: this.reviewGraph(s, board.items), execution: this.executionOf(s) });
+          this.emitTaskGraph(s, board.items);
           if (action.action === 'complete' || action.action === 'fail') {
             const task = next.tasks.find((task) => task.id === action.id)!;
             await this.experience.candidate(s.projectId, s.sessionId, task, board.items, s.runId, this.state.model, s.trace.filter((event) => event.runId === s.runId && event.type === 'tool_end' && event.ok).map((event) => event.tool ?? ''), this.deps.tasks.list(board.items.filter((item) => task.outputs.includes(item.id) && item.taskId).map((item) => item.taskId!)).map((task) => task.workflowVersion).filter(Boolean).sort().join('/') || undefined);
@@ -1723,9 +1741,14 @@ export class AgentHub {
   private onTask(t: Task) {
     void this.taskEvents.observe(t).catch((error) => console.error('agent: could not record owned task event', error));
     if (ACTIVE.has(t.status)) return;
-    for (const s of this.live.values()) if (s.trace.some((e) => e.taskIds?.includes(t.id))) {
-      this.traceGeneration(s, t);
-      void this.save(s).catch((err) => console.error('agent: could not save generation trace', err));
+    for (const s of this.live.values()) {
+      if (s.trace.some((e) => e.taskIds?.includes(t.id))) {
+        this.traceGeneration(s, t);
+        void this.save(s).catch((err) => console.error('agent: could not save generation trace', err));
+      }
+      if (s.taskGraph.tasks.length && (t.agentOwner?.projectId === s.projectId || s.trace.some((e) => e.taskIds?.includes(t.id)) || s.taskGraph.tasks.some((task) => ['running', 'reviewing', 'completed'].includes(task.status)))) {
+        void this.syncGraph(s, true).catch((err) => console.error('agent: could not refresh task graph after task end', err));
+      }
     }
     // A wait_for_items call sees the same event and marks its items as seen; let it go first.
     setTimeout(() => this.checkWatches(t.id), 500);
@@ -1942,13 +1965,17 @@ export class AgentHub {
     return `<canvas_context selection="${selected.map((i) => i.id).join(',')}">\n${lines.join('\n')}\n</canvas_context>\n\n`;
   }
 
-  private async syncGraph(s: Session) {
+  private async syncGraph(s: Session, emitIfChanged = false) {
+    const sessionId = s.sessionId;
     const board = await readBoard(this.deps, s.projectId);
+    if (s.sessionId !== sessionId) return board;
     const reconciled = reconcileTaskGraph(s.taskGraph, board.items, this.opts.enhancement === 'legacy');
     if (reconciled !== s.taskGraph) {
       s.taskGraph = reconciled;
       await this.save(s);
-      this.emit({ projectId: s.projectId, taskGraph: this.reviewGraph(s, board.items), execution: this.executionOf(s) });
+      this.emitTaskGraph(s, board.items);
+    } else if (emitIfChanged && s.taskGraph.tasks.length) {
+      this.emitTaskGraph(s, board.items, true);
     }
     return board;
   }
@@ -2190,8 +2217,26 @@ export class AgentHub {
       // was accepted into pi's queues; start it before reporting the session idle.
       const queued = drainQueued(s.agent);
       if (queued.length) { s.done = this.run(s, queued); return; }
+      let taskGraph: AgentTaskGraph | undefined;
+      if (s.taskGraph.tasks.length) {
+        const sessionId = s.sessionId;
+        const board = await readBoard(this.deps, s.projectId).catch(() => undefined);
+        if (board && s.sessionId === sessionId) {
+          const reconciled = reconcileTaskGraph(s.taskGraph, board.items, this.opts.enhancement === 'legacy');
+          if (reconciled !== s.taskGraph) {
+            s.taskGraph = reconciled;
+            await this.save(s).catch((err) => console.error('agent: could not save reconciled task graph', err));
+          }
+          const graph = this.reviewGraph(s, board.items);
+          const key = JSON.stringify(graph);
+          if (key !== s.lastTaskGraphJson) {
+            s.lastTaskGraphJson = key;
+            taskGraph = graph;
+          }
+        }
+      }
       s.running = false;
-      this.emit({ projectId: s.projectId, running: false, usage: s.usage, execution: this.executionOf(s) });
+      this.emit({ projectId: s.projectId, running: false, usage: s.usage, execution: this.executionOf(s), ...(taskGraph ? { taskGraph } : {}) });
     }
   }
 

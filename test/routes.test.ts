@@ -297,6 +297,10 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     assert.equal((await (await request('/api/settings')).json()).agentApiKeyConfigured, false);
     assert.equal('agentApiKey' in JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')), false);
     assert.equal((await request('/api/settings', 'PUT', { agentEmbeddingBaseUrl: 'ftp://invalid.example' })).status, 400);
+    assert.equal((await request('/api/settings', 'PUT', { agentBaseUrl: null })).status, 400);
+    assert.equal((await request('/api/settings', 'PUT', { agentBaseUrl: 123 })).status, 400);
+    assert.equal((await request('/api/settings', 'PUT', { agentEmbeddingBaseUrl: null })).status, 400);
+    assert.equal((await request('/api/settings', 'PUT', { agentEmbeddingBaseUrl: { url: 'https://embed.example.com' } })).status, 400);
     const embeddingRes = await request('/api/settings', 'PUT', {
       agentEmbeddingModel: 'text-embedding-3-small',
       agentEmbeddingBaseUrl: 'https://embed.example.com/v1/',

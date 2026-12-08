@@ -1511,27 +1511,60 @@ test('drainQueued drains all steering and follow-up messages without dropping or
 });
 
 test('SettingsStore isolates embedding API keys across origins while preserving explicit and same-origin keys', async () => {
+  const prevBase = process.env.AGENT_BASE_URL;
+  const prevEmbedBase = process.env.AGENT_EMBEDDING_BASE_URL;
+  delete process.env.AGENT_BASE_URL;
+  delete process.env.AGENT_EMBEDDING_BASE_URL;
+  try {
+    const store = new SettingsStore();
+    await store.init();
+    await store.saveAgentConfig({
+      baseUrl: '',
+      apiKey: 'chat-secret',
+      embeddingModel: 'text-embedding-3-small',
+      embeddingBaseUrl: '',
+    });
+    assert.equal(store.agentConfig().embedding?.baseUrl, undefined);
+    assert.equal(store.agentConfig().embedding?.apiKey, undefined, 'unset agentBaseUrl and embeddingBaseUrl must not send agentApiKey to OpenAI default embeddings endpoint');
+    await store.saveAgentConfig({
+      baseUrl: 'https://chat.example.com/v1',
+      embeddingBaseUrl: 'https://embed.example.com/v1',
+    });
+    assert.equal(store.agentConfig().embedding?.apiKey, undefined, 'cross-origin embedding endpoint must not receive chat apiKey');
+    await store.saveAgentConfig({ embeddingBaseUrl: 'https://chat.example.com/v1/sub' });
+    assert.equal(store.agentConfig().embedding?.apiKey, 'chat-secret', 'same-origin embedding inherits chat apiKey');
+    await store.saveAgentConfig({ embeddingBaseUrl: 'https://embed.example.com/v1', embeddingApiKey: 'embed-secret' });
+    assert.equal(store.agentConfig().embedding?.apiKey, 'embed-secret');
+    assert.equal(store.value.agentEmbeddingApiKeyConfigured, true);
+    assert.equal('agentEmbeddingApiKey' in store.value, false);
+    const reloaded = new SettingsStore();
+    await reloaded.init();
+    assert.equal(reloaded.agentConfig().embedding?.apiKey, 'embed-secret');
+    await store.saveAgentConfig({ clearEmbeddingApiKey: true, embeddingBaseUrl: '' });
+    assert.equal(store.value.agentEmbeddingApiKeyConfigured, false);
+    assert.equal(store.agentConfig().embedding?.apiKey, 'chat-secret', 'unset embeddingBaseUrl falls back to configured chat baseUrl and apiKey');
+    await store.saveAgentConfig({ baseUrl: '' });
+    assert.equal(store.agentConfig().embedding?.apiKey, undefined, 'clearing baseUrl clears inherited fallback key for default embeddings endpoint');
+  } finally {
+    if (prevBase !== undefined) process.env.AGENT_BASE_URL = prevBase;
+    if (prevEmbedBase !== undefined) process.env.AGENT_EMBEDDING_BASE_URL = prevEmbedBase;
+  }
+});
+
+test('SettingsStore serializes concurrent persists without temporary file races', async () => {
   const store = new SettingsStore();
   await store.init();
-  await store.saveAgentConfig({
-    baseUrl: 'https://chat.example.com/v1',
-    apiKey: 'chat-secret',
-    embeddingModel: 'text-embedding-3-small',
-    embeddingBaseUrl: 'https://embed.example.com/v1',
-  });
-  assert.equal(store.agentConfig().embedding?.apiKey, undefined, 'cross-origin embedding endpoint must not receive chat apiKey');
-  await store.saveAgentConfig({ embeddingBaseUrl: 'https://chat.example.com/v1/sub' });
-  assert.equal(store.agentConfig().embedding?.apiKey, 'chat-secret', 'same-origin embedding inherits chat apiKey');
-  await store.saveAgentConfig({ embeddingBaseUrl: 'https://embed.example.com/v1', embeddingApiKey: 'embed-secret' });
-  assert.equal(store.agentConfig().embedding?.apiKey, 'embed-secret');
-  assert.equal(store.value.agentEmbeddingApiKeyConfigured, true);
-  assert.equal('agentEmbeddingApiKey' in store.value, false);
+  await Promise.all([
+    store.saveAgentConfig({ model: 'deepseek-flash', baseUrl: 'https://chat.example.com/v1' }),
+    store.saveAgentConfig({ thinking: 'high', reasoning: true }),
+    store.saveAgentConfig({ contextWindow: 64_000, model: 'deepseek-v4-pro' }),
+  ]);
   const reloaded = new SettingsStore();
   await reloaded.init();
-  assert.equal(reloaded.agentConfig().embedding?.apiKey, 'embed-secret');
-  await store.saveAgentConfig({ clearEmbeddingApiKey: true, embeddingBaseUrl: '' });
-  assert.equal(store.value.agentEmbeddingApiKeyConfigured, false);
-  assert.equal(store.agentConfig().embedding?.apiKey, 'chat-secret', 'unset embeddingBaseUrl falls back to chat baseUrl and apiKey');
+  assert.equal(reloaded.value.agentModel, 'deepseek-v4-pro');
+  assert.equal(reloaded.value.agentThinking, 'high');
+  assert.equal(reloaded.value.agentReasoning, true);
+  assert.equal(reloaded.value.agentContextWindow, 64_000);
 });
 
 test('plan mode permits drafting task graphs with update_task_graph(plan) while blocking start and writes', async () => {
@@ -1649,6 +1682,63 @@ test('generate_video supports retry_of and stops once retry budget is exhausted'
   assert.match(blockedTool.summary, /重试预算/);
 });
 
+test('batch_generate_videos supports retry_of through approval cards and enforces retry budget', async () => {
+  const board = await projects.create('batch-video-retry-of');
+  const frame = {
+    id: 'frame0000bv1',
+    kind: 'image' as const,
+    x: 0,
+    y: 0,
+    w: 512,
+    h: 288,
+    createdAt: 1,
+    asset: { id: 'aframe0000bv1', url: '/files/aframe0000bv1.png', kind: 'image' as const, mime: 'image/png', width: 1280, height: 720 },
+  };
+  const clip = (id: string, retryOf?: string) => ({
+    id,
+    kind: 'video' as const,
+    x: 600,
+    y: 0,
+    w: 512,
+    h: 288,
+    createdAt: 1,
+    ...(retryOf ? { retryOf } : {}),
+    asset: { id: `asset-${id}`, url: `/files/${id}.mp4`, kind: 'video' as const, mime: 'video/mp4', width: 1280, height: 720 },
+  });
+  await projects.patchItems(board.id, { upsert: [frame, clip('clip0'), clip('clip1', 'clip0'), clip('clip2', 'clip1')] });
+  const tasks = fakeTasks();
+  const { hub } = await hubWith(tasks, [
+    fauxAssistantMessage(
+      fauxToolCall('batch_generate_videos', {
+        jobs: [{ prompt: '她轻轻挥手', first_frame_id: frame.id, name: 'S01', retry_of: 'clip0' }],
+      }),
+    ),
+    say('等你确认重做视频'),
+    fauxAssistantMessage(
+      fauxToolCall('batch_generate_videos', {
+        jobs: [{ prompt: '再次重做超过上限', first_frame_id: frame.id, name: 'S01', retry_of: 'clip2' }],
+      }),
+    ),
+    say('已超过重试次数上限'),
+  ]);
+  await hub.send(board.id, { text: '批量重做第一段' });
+  const view = await settled(hub, board.id);
+  const card = view.entries.find((e) => e.kind === 'tool' && e.tool === 'batch_generate_videos' && e.status === 'waiting');
+  assert.ok(card?.kind === 'tool' && card.approval?.prompts?.length === 1);
+  await hub.approve(board.id, card.id, true, ['她推门后回头微笑']);
+  assert.equal(tasks.created.length, 1);
+  assert.equal(tasks.created[0].op === 'video.generate' && tasks.created[0].prompt, '她推门后回头微笑');
+  const boardAfter = (await projects.get(board.id))!;
+  const createdItem = boardAfter.items.find((i) => i.taskId === [...tasks.records.keys()][0]);
+  assert.equal(createdItem?.retryOf, 'clip0');
+
+  await hub.send(board.id, { text: '超过上限再重做' });
+  const limitView = await settled(hub, board.id);
+  const blockedTool = limitView.entries.filter((e) => e.kind === 'tool' && e.tool === 'batch_generate_videos').at(-1);
+  assert.ok(blockedTool?.kind === 'tool' && blockedTool.status === 'error');
+  assert.match(blockedTool.summary, /重试预算/);
+});
+
 test('taskGraph SSE events include reviewSignatures and execution budget state', async () => {
   const board = await projects.create('sse-graph-budget');
   await projects.patchItems(board.id, { upsert: [{ id: 'note-out', kind: 'text', text: '成品脚本', x: 0, y: 0, w: 100, h: 100, createdAt: 1 }] });
@@ -1673,6 +1763,65 @@ test('taskGraph SSE events include reviewSignatures and execution budget state',
   assert.ok(reviewing?.taskGraph?.tasks[0]?.reviewSignatures?.taste, 'SSE taskGraph should include user reviewSignatures');
   const budgetEvent = emitted.findLast((e) => e.execution !== undefined);
   assert.equal(budgetEvent?.execution?.sessionGenerationLimit, 12);
+});
+
+test('taskGraph SSE pushes refreshed reviewSignatures when async generation finishes so user acceptance succeeds', async () => {
+  const board = await projects.create('async-acceptance-signature');
+  const tasks = fakeTasks();
+  const { hub, emitted } = await hubWith(tasks, [
+    fauxAssistantMessage(
+      fauxToolCall('update_task_graph', {
+        action: 'plan',
+        revision: 0,
+        plan: {
+          objective: '生成角色概念图并由用户确认',
+          tasks: [{ id: 'hero', objective: '生成主角概念图', dependencies: [], acceptanceCriteria: [{ id: 'taste', description: '用户认可主角形象', validator: { kind: 'user' } }] }],
+        },
+      }),
+    ),
+    fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'start', revision: 1, id: 'hero' })),
+    fauxAssistantMessage(fauxToolCall('generate_image', { prompt: '穿黑风衣的侦探半身像', task_id: 'hero' })),
+    say('已提交生成，出图后可直接在任务图里验收'),
+  ]);
+  await hub.send(board.id, { text: '生成主角概念图并等我验收' });
+  const view = await settled(hub, board.id);
+  const placeholderIdx = emitted.findLastIndex((e) => e.taskGraph?.tasks[0]?.status === 'reviewing');
+  const placeholderEvent = placeholderIdx >= 0 ? emitted[placeholderIdx] : undefined;
+  const placeholderSig = placeholderEvent?.taskGraph?.tasks[0]?.reviewSignatures?.taste;
+  assert.ok(placeholderSig, 'initial reviewing SSE event carries placeholder review signature');
+
+  const taskId = [...tasks.records.keys()][0];
+  assert.ok(taskId);
+  tasks.finish(taskId);
+
+  let freshSig: string | undefined;
+  let freshRevision = placeholderEvent!.taskGraph!.revision;
+  for (let i = 0; i < 50; i++) {
+    const latest = emitted
+      .slice(placeholderIdx + 1)
+      .findLast((e) => e.taskGraph?.tasks[0]?.status === 'reviewing' && e.taskGraph.tasks[0].reviewSignatures?.taste && e.taskGraph.tasks[0].reviewSignatures.taste !== placeholderSig);
+    if (latest?.taskGraph) {
+      freshSig = latest.taskGraph.tasks[0].reviewSignatures?.taste;
+      freshRevision = latest.taskGraph.revision;
+      break;
+    }
+    await sleep(20);
+  }
+  assert.ok(freshSig && freshSig !== placeholderSig, 'SSE must push updated reviewSignatures once async generation finishes');
+  await assert.rejects(
+    hub.taskFeedback(board.id, 'hero', { sessionId: view.sessionId, revision: freshRevision, criterionId: 'taste', signature: placeholderSig, verdict: 'pass', note: '旧签名' }),
+    /验收对象已改变/,
+  );
+  const updatedGraph = await hub.taskFeedback(board.id, 'hero', {
+    sessionId: view.sessionId,
+    revision: freshRevision,
+    criterionId: 'taste',
+    signature: freshSig,
+    verdict: 'pass',
+    note: '气质到位，认可当前结果',
+  });
+  assert.equal(updatedGraph.tasks[0].userValidation?.[0]?.signature, freshSig);
+  assert.equal(updatedGraph.tasks[0].userValidation?.[0]?.verdict, 'pass');
 });
 
 test('stateful readOnly tools execute sequentially in one turn without losing memory counts or leaving multiple pending cards', async () => {

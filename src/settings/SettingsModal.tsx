@@ -1,5 +1,5 @@
 import { Loader2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { LANGS, type Lang } from '../../shared/i18n';
 import type { ModelInstallInfo, ModelSource, Settings } from '../../shared/types';
 import { refreshAgent } from '../assistant/AgentPanel';
@@ -50,6 +50,7 @@ export function SettingsModal() {
   const [agentEmbeddingKeyConfigured, setAgentEmbeddingKeyConfigured] = useState(false);
   const [embeddingOpen, setEmbeddingOpen] = useState(false);
   const savedAgentRef = useRef<SavedAgentSnapshot>(EMPTY_AGENT);
+  const savingAgentRef = useRef(false);
   const [busy, setBusy] = useState<'test' | 'save' | 'license' | 'agent' | 'models' | null>(null);
   const [install, setInstall] = useState<ModelInstallInfo | null>(null);
   const [modelSource, setModelSource] = useState<ModelSource>('auto');
@@ -165,22 +166,40 @@ export function SettingsModal() {
     location.reload();
   };
 
+  const restoreAgent = () => {
+    const snap = savedAgentRef.current;
+    setAgentModel(snap.model);
+    setAgentBaseUrl(snap.baseUrl);
+    setAgentContextWindow(snap.contextWindow);
+    setAgentReasoning(snap.reasoning);
+    setAgentEmbeddingModel(snap.embeddingModel);
+    setAgentEmbeddingBaseUrl(snap.embeddingBaseUrl);
+  };
+  const blurOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+  };
+
   /** Changes apply as soon as they are made; a text field saves when it loses focus and actually changed. */
   const saveAgent = async (patch: Parameters<typeof api.saveSettings>[0]) => {
+    if (savingAgentRef.current) return;
+    savingAgentRef.current = true;
     setBusy('agent');
     try {
       const r = await api.saveSettings(patch);
       showAgent(r.settings);
-      setAgentApiKey('');
-      setAgentEmbeddingApiKey('');
+      if (patch.agentApiKey !== undefined || patch.clearAgentApiKey) setAgentApiKey('');
+      if (patch.agentEmbeddingApiKey !== undefined || patch.clearAgentEmbeddingApiKey) setAgentEmbeddingApiKey('');
       void refreshAgent();
     } catch (err) {
+      restoreAgent();
       toast((err as Error).message, 'error');
     } finally {
+      savingAgentRef.current = false;
       setBusy(null);
     }
   };
   const pickAgentPreset = (id: string) => {
+    if (savingAgentRef.current) return;
     const nextBase = agentBaseUrl.trim() || DEEPSEEK_URL;
     setAgentModel(id);
     setAgentBaseUrl(nextBase);
@@ -221,8 +240,12 @@ export function SettingsModal() {
     void saveAgent({ agentContextWindow: n });
   };
   const switchReasoning = (on: boolean) => {
+    if (savingAgentRef.current) return;
+    if (on === savedAgentRef.current.reasoning) {
+      setAgentReasoning(on);
+      return;
+    }
     setAgentReasoning(on);
-    if (on === savedAgentRef.current.reasoning) return;
     void saveAgent({ agentReasoning: on });
   };
   const commitEmbeddingModel = () => {
@@ -302,7 +325,7 @@ export function SettingsModal() {
               disabled={busy === 'agent'}
               onChange={(e) => setAgentBaseUrl(e.target.value)}
               onBlur={commitAgentBase}
-              onKeyDown={(e) => e.key === 'Enter' && commitAgentBase()}
+              onKeyDown={blurOnEnter}
             />
           </label>
           <label className="cfg-row">
@@ -316,7 +339,7 @@ export function SettingsModal() {
               disabled={busy === 'agent'}
               onChange={(e) => setAgentApiKey(e.target.value)}
               onBlur={commitAgentKey}
-              onKeyDown={(e) => e.key === 'Enter' && commitAgentKey()}
+              onKeyDown={blurOnEnter}
             />
             {agentKeyConfigured && <button className="cfg-clear" disabled={busy === 'agent'} onClick={() => void saveAgent({ clearAgentApiKey: true })}>{t('清除')}</button>}
           </label>
@@ -330,7 +353,7 @@ export function SettingsModal() {
               disabled={busy === 'agent'}
               onChange={(e) => setAgentModel(e.target.value)}
               onBlur={commitAgentModel}
-              onKeyDown={(e) => e.key === 'Enter' && commitAgentModel()}
+              onKeyDown={blurOnEnter}
             />
           </label>
           <div className="cfg-presets">
@@ -358,7 +381,7 @@ export function SettingsModal() {
               disabled={busy === 'agent'}
               onChange={(e) => setAgentContextWindow(e.target.value)}
               onBlur={commitContextWindow}
-              onKeyDown={(e) => e.key === 'Enter' && commitContextWindow()}
+              onKeyDown={blurOnEnter}
             />
           </label>
           <label className="cfg-row">
@@ -387,7 +410,7 @@ export function SettingsModal() {
                 disabled={busy === 'agent'}
                 onChange={(e) => setAgentEmbeddingModel(e.target.value)}
                 onBlur={commitEmbeddingModel}
-                onKeyDown={(e) => e.key === 'Enter' && commitEmbeddingModel()}
+                onKeyDown={blurOnEnter}
               />
             </label>
             <label className="cfg-row">
@@ -400,7 +423,7 @@ export function SettingsModal() {
                 disabled={busy === 'agent'}
                 onChange={(e) => setAgentEmbeddingBaseUrl(e.target.value)}
                 onBlur={commitEmbeddingBase}
-                onKeyDown={(e) => e.key === 'Enter' && commitEmbeddingBase()}
+                onKeyDown={blurOnEnter}
               />
             </label>
             <label className="cfg-row">
@@ -414,7 +437,7 @@ export function SettingsModal() {
                 disabled={busy === 'agent'}
                 onChange={(e) => setAgentEmbeddingApiKey(e.target.value)}
                 onBlur={commitEmbeddingKey}
-                onKeyDown={(e) => e.key === 'Enter' && commitEmbeddingKey()}
+                onKeyDown={blurOnEnter}
               />
               {agentEmbeddingKeyConfigured && (
                 <button className="cfg-clear" disabled={busy === 'agent'} onClick={() => void saveAgent({ clearAgentEmbeddingApiKey: true })}>

@@ -1,10 +1,11 @@
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { APPROVAL_MODES, type ApprovalMode, type ModelSource, type Settings } from '../shared/types.ts';
 import { config } from './config.ts';
 import { isLang } from '../shared/i18n.ts';
 import { setServerLang, t } from './i18n.ts';
 import { MIRROR, OFFICIAL } from './models/sources.ts';
+import { writeJson } from './persistence/json.ts';
 
 export interface AgentConfig {
   model: string;
@@ -146,7 +147,7 @@ export class SettingsStore {
     const embeddingBaseUrl = this.value.agentEmbeddingBaseUrl?.trim() || process.env.AGENT_EMBEDDING_BASE_URL?.trim() || undefined;
     const embeddingApiKey = this.agentEmbeddingApiKey || process.env.AGENT_EMBEDDING_API_KEY?.trim() || undefined;
     const resolvedEmbeddingKey =
-      embeddingApiKey ?? (!embeddingBaseUrl || (baseUrl !== undefined && sameOrigin(embeddingBaseUrl, baseUrl)) ? apiKey : undefined);
+      embeddingApiKey ?? (baseUrl !== undefined && (!embeddingBaseUrl || sameOrigin(embeddingBaseUrl, baseUrl)) ? apiKey : undefined);
     const embedding = embeddingModel
       ? {
           model: embeddingModel,
@@ -218,16 +219,17 @@ export class SettingsStore {
   }
 
   private async persist() {
-    const saved: Partial<Settings> & { agentApiKey?: string; agentEmbeddingApiKey?: string; hfToken?: string } = {
-      ...this.value,
-      ...(this.agentApiKey ? { agentApiKey: this.agentApiKey } : {}),
-      ...(this.agentEmbeddingApiKey ? { agentEmbeddingApiKey: this.agentEmbeddingApiKey } : {}),
-      ...(this.hfToken ? { hfToken: this.hfToken } : {}),
-    };
-    // Follow the host's current port after a restart, unless the user chose another executor.
-    if (saved.comfyUrl === process.env.KYNFLOW_HOST_COMFY_URL) delete saved.comfyUrl;
-    await writeFile(`${this.file}.tmp`, JSON.stringify(saved, null, 1));
-    await rename(`${this.file}.tmp`, this.file);
+    await writeJson(this.file, () => {
+      const saved: Partial<Settings> & { agentApiKey?: string; agentEmbeddingApiKey?: string; hfToken?: string } = {
+        ...this.value,
+        ...(this.agentApiKey ? { agentApiKey: this.agentApiKey } : {}),
+        ...(this.agentEmbeddingApiKey ? { agentEmbeddingApiKey: this.agentEmbeddingApiKey } : {}),
+        ...(this.hfToken ? { hfToken: this.hfToken } : {}),
+      };
+      // Follow the host's current port after a restart, unless the user chose another executor.
+      if (saved.comfyUrl === process.env.KYNFLOW_HOST_COMFY_URL) delete saved.comfyUrl;
+      return saved;
+    });
   }
 }
 

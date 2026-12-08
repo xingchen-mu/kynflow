@@ -28,6 +28,7 @@ export function registerProjectsRoutes(app: Hono, { projects, agent, assets, tas
     const project = await projects.restoreSnapshot(c.req.param('id'), c.req.param('snapshotId'));
     if (!project) return c.json({ error: t('快照不存在') }, 404);
     projectEvents.emit({ id: project.id, updatedAt: project.updatedAt, by: writer(c) });
+    agent.noteBoardChange(project.id);
     return c.json(project);
   });
   app.post('/api/projects/:id/branches', async (c) => {
@@ -73,6 +74,7 @@ export function registerProjectsRoutes(app: Hono, { projects, agent, assets, tas
       const p = await projects.save(c.req.param('id'), patch, baseUpdatedAt);
       if (!p) return c.json({ error: t('画布不存在') }, 404);
       projectEvents.emit({ id: p.id, updatedAt: p.updatedAt, by: writer(c) });
+      agent.noteBoardChange(p.id);
       return c.json({ updatedAt: p.updatedAt });
     } catch (err) {
       if (err instanceof ProjectConflict) return c.json({ error: err.message, project: err.project }, 409);
@@ -87,6 +89,7 @@ export function registerProjectsRoutes(app: Hono, { projects, agent, assets, tas
     const p = await projects.patchItems(c.req.param('id'), body);
     if (!p) return c.json({ error: t('画布不存在') }, 404);
     projectEvents.emit({ id: p.id, updatedAt: p.updatedAt, by: writer(c) });
+    agent.noteBoardChange(p.id);
     return c.json({ updatedAt: p.updatedAt, itemCount: p.items.length });
   });
   // Re-run the same edit from a final-cut item's stored clip list (redo a shot, then recompose).
@@ -117,6 +120,7 @@ export function registerProjectsRoutes(app: Hono, { projects, agent, assets, tas
     const p = await projects.patchItems(projectId, { upsert: [updated] });
     if (!p) return c.json({ error: t('画布不存在') }, 404);
     projectEvents.emit({ id: p.id, updatedAt: p.updatedAt, by: writer(c) });
+    agent.noteBoardChange(p.id);
     return c.json({ updatedAt: p.updatedAt, duration: cut.duration, cues: cut.cues.length });
   });
   app.delete('/api/projects/:id', async (c) => {
