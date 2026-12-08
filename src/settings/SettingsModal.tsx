@@ -1,19 +1,37 @@
 import { Loader2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { LANGS, type Lang } from '../../shared/i18n';
 import type { ModelInstallInfo, ModelSource, Settings } from '../../shared/types';
+import { refreshAgent } from '../assistant/AgentPanel';
 import { openDownloads } from '../models/actions';
 import { SourcePicker } from '../models/DownloadsModal';
-import { Dropdown } from '../components/Dropdown';
 import { api } from '../lib/api';
 import { setComposer, toast, useStore } from '../store';
 
 const DEEPSEEK_URL = 'https://api.deepseek.com';
-const AGENT_MODELS = ['deepseek-flash', 'deepseek-v4-pro'];
+const AGENT_PRESETS = ['deepseek-flash', 'deepseek-v4-pro'];
 import { lang, rememberLang, rich, t } from '../i18n';
 import { Modal } from '../components/Modal';
 
 const close = () => useStore.setState({ modal: null });
+
+interface SavedAgentSnapshot {
+  model: string;
+  baseUrl: string;
+  contextWindow: string;
+  reasoning: boolean;
+  embeddingModel: string;
+  embeddingBaseUrl: string;
+}
+
+const EMPTY_AGENT: SavedAgentSnapshot = {
+  model: '',
+  baseUrl: '',
+  contextWindow: '',
+  reasoning: false,
+  embeddingModel: '',
+  embeddingBaseUrl: '',
+};
 
 export function SettingsModal() {
   const workflows = useStore((s) => s.workflows);
@@ -24,6 +42,15 @@ export function SettingsModal() {
   const [agentBaseUrl, setAgentBaseUrl] = useState('');
   const [agentApiKey, setAgentApiKey] = useState('');
   const [agentKeyConfigured, setAgentKeyConfigured] = useState(false);
+  const [agentContextWindow, setAgentContextWindow] = useState('');
+  const [agentReasoning, setAgentReasoning] = useState(false);
+  const [agentEmbeddingModel, setAgentEmbeddingModel] = useState('');
+  const [agentEmbeddingBaseUrl, setAgentEmbeddingBaseUrl] = useState('');
+  const [agentEmbeddingApiKey, setAgentEmbeddingApiKey] = useState('');
+  const [agentEmbeddingKeyConfigured, setAgentEmbeddingKeyConfigured] = useState(false);
+  const [embeddingOpen, setEmbeddingOpen] = useState(false);
+  const savedAgentRef = useRef<SavedAgentSnapshot>(EMPTY_AGENT);
+  const savingAgentRef = useRef(false);
   const [busy, setBusy] = useState<'test' | 'save' | 'license' | 'agent' | 'models' | null>(null);
   const [install, setInstall] = useState<ModelInstallInfo | null>(null);
   const [modelSource, setModelSource] = useState<ModelSource>('auto');
@@ -32,9 +59,22 @@ export function SettingsModal() {
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const showAgent = (s: Settings) => {
-    setAgentModel((s.agentModel ?? '').replace(/^deepseek\//, '') || AGENT_MODELS[0]);
-    setAgentBaseUrl(s.agentBaseUrl || DEEPSEEK_URL);
+    const model = s.agentModel ?? '';
+    const baseUrl = s.agentBaseUrl ?? '';
+    const contextWindow = s.agentContextWindow ? String(s.agentContextWindow) : '';
+    const reasoning = Boolean(s.agentReasoning);
+    const embeddingModel = s.agentEmbeddingModel ?? '';
+    const embeddingBaseUrl = s.agentEmbeddingBaseUrl ?? '';
+    setAgentModel(model);
+    setAgentBaseUrl(baseUrl);
     setAgentKeyConfigured(Boolean(s.agentApiKeyConfigured));
+    setAgentContextWindow(contextWindow);
+    setAgentReasoning(reasoning);
+    setAgentEmbeddingModel(embeddingModel);
+    setAgentEmbeddingBaseUrl(embeddingBaseUrl);
+    setAgentEmbeddingKeyConfigured(Boolean(s.agentEmbeddingApiKeyConfigured));
+    if (embeddingModel || embeddingBaseUrl || s.agentEmbeddingApiKeyConfigured) setEmbeddingOpen(true);
+    savedAgentRef.current = { model, baseUrl, contextWindow, reasoning, embeddingModel, embeddingBaseUrl };
   };
 
   useEffect(() => {
@@ -126,31 +166,104 @@ export function SettingsModal() {
     location.reload();
   };
 
-  /** Changes apply as soon as they are made; a text field saves when it loses focus. */
+  const restoreAgent = () => {
+    const snap = savedAgentRef.current;
+    setAgentModel(snap.model);
+    setAgentBaseUrl(snap.baseUrl);
+    setAgentContextWindow(snap.contextWindow);
+    setAgentReasoning(snap.reasoning);
+    setAgentEmbeddingModel(snap.embeddingModel);
+    setAgentEmbeddingBaseUrl(snap.embeddingBaseUrl);
+  };
+  const blurOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+  };
+
+  /** Changes apply as soon as they are made; a text field saves when it loses focus and actually changed. */
   const saveAgent = async (patch: Parameters<typeof api.saveSettings>[0]) => {
+    if (savingAgentRef.current) return;
+    savingAgentRef.current = true;
     setBusy('agent');
     try {
       const r = await api.saveSettings(patch);
       showAgent(r.settings);
-      setAgentApiKey('');
+      if (patch.agentApiKey !== undefined || patch.clearAgentApiKey) setAgentApiKey('');
+      if (patch.agentEmbeddingApiKey !== undefined || patch.clearAgentEmbeddingApiKey) setAgentEmbeddingApiKey('');
+      void refreshAgent();
     } catch (err) {
+      restoreAgent();
       toast((err as Error).message, 'error');
     } finally {
+      savingAgentRef.current = false;
       setBusy(null);
     }
   };
-  const modelBase = () => agentBaseUrl.trim() || DEEPSEEK_URL;
-  const pickAgentModel = (id: string) => {
+  const pickAgentPreset = (id: string) => {
+    if (savingAgentRef.current) return;
+    const nextBase = agentBaseUrl.trim() || DEEPSEEK_URL;
     setAgentModel(id);
-    void saveAgent({ agentModel: id, agentBaseUrl: modelBase(), agentReasoning: true });
+    setAgentBaseUrl(nextBase);
+    setAgentReasoning(true);
+    void saveAgent({ agentModel: id, agentBaseUrl: nextBase, agentReasoning: true });
   };
   const commitAgentBase = () => {
-    setAgentBaseUrl(modelBase());
-    void saveAgent({ agentBaseUrl: modelBase(), agentModel: agentModel || AGENT_MODELS[0] });
+    const next = agentBaseUrl.trim();
+    setAgentBaseUrl(next);
+    if (next === savedAgentRef.current.baseUrl) return;
+    void saveAgent({ agentBaseUrl: next });
   };
   const commitAgentKey = () => {
-    if (!agentApiKey.trim()) return;
-    void saveAgent({ agentApiKey: agentApiKey.trim(), agentBaseUrl: modelBase(), agentModel: agentModel || AGENT_MODELS[0] });
+    const next = agentApiKey.trim();
+    if (!next) return;
+    void saveAgent({ agentApiKey: next });
+  };
+  const commitAgentModel = () => {
+    const next = agentModel.trim();
+    setAgentModel(next);
+    if (next === savedAgentRef.current.model) return;
+    void saveAgent({ agentModel: next });
+  };
+  const commitContextWindow = () => {
+    const next = agentContextWindow.trim();
+    setAgentContextWindow(next);
+    if (next === savedAgentRef.current.contextWindow) return;
+    if (!next) {
+      void saveAgent({ agentContextWindow: null });
+      return;
+    }
+    const n = Number(next);
+    if (!Number.isInteger(n) || n < 16_000 || n > 10_000_000) {
+      toast(t('上下文长度要填 {min}–{max} 之间的整数（单位 token）', { min: 16_000, max: 10_000_000 }), 'error');
+      setAgentContextWindow(savedAgentRef.current.contextWindow);
+      return;
+    }
+    void saveAgent({ agentContextWindow: n });
+  };
+  const switchReasoning = (on: boolean) => {
+    if (savingAgentRef.current) return;
+    if (on === savedAgentRef.current.reasoning) {
+      setAgentReasoning(on);
+      return;
+    }
+    setAgentReasoning(on);
+    void saveAgent({ agentReasoning: on });
+  };
+  const commitEmbeddingModel = () => {
+    const next = agentEmbeddingModel.trim();
+    setAgentEmbeddingModel(next);
+    if (next === savedAgentRef.current.embeddingModel) return;
+    void saveAgent({ agentEmbeddingModel: next });
+  };
+  const commitEmbeddingBase = () => {
+    const next = agentEmbeddingBaseUrl.trim();
+    setAgentEmbeddingBaseUrl(next);
+    if (next === savedAgentRef.current.embeddingBaseUrl) return;
+    void saveAgent({ agentEmbeddingBaseUrl: next });
+  };
+  const commitEmbeddingKey = () => {
+    const next = agentEmbeddingApiKey.trim();
+    if (!next) return;
+    void saveAgent({ agentEmbeddingApiKey: next });
   };
 
   return (
@@ -207,12 +320,12 @@ export function SettingsModal() {
             <input
               className="cfg-input"
               value={agentBaseUrl}
-              placeholder={DEEPSEEK_URL}
+              placeholder={t('例如 {url}（内置模型可留空）', { url: DEEPSEEK_URL })}
               spellCheck={false}
               disabled={busy === 'agent'}
               onChange={(e) => setAgentBaseUrl(e.target.value)}
               onBlur={commitAgentBase}
-              onKeyDown={(e) => e.key === 'Enter' && commitAgentBase()}
+              onKeyDown={blurOnEnter}
             />
           </label>
           <label className="cfg-row">
@@ -226,24 +339,114 @@ export function SettingsModal() {
               disabled={busy === 'agent'}
               onChange={(e) => setAgentApiKey(e.target.value)}
               onBlur={commitAgentKey}
-              onKeyDown={(e) => e.key === 'Enter' && commitAgentKey()}
+              onKeyDown={blurOnEnter}
             />
             {agentKeyConfigured && <button className="cfg-clear" disabled={busy === 'agent'} onClick={() => void saveAgent({ clearAgentApiKey: true })}>{t('清除')}</button>}
           </label>
-          <div className="cfg-row">
+          <label className="cfg-row">
             <span className="cfg-key">{t('模型')}</span>
-            <span className="cfg-dd">
-              <Dropdown
-                value={agentModel}
-                options={[
-                  ...(!AGENT_MODELS.includes(agentModel) ? [{ value: agentModel, label: agentModel }] : []),
-                  ...AGENT_MODELS.map((m) => ({ value: m, label: m })),
-                ]}
-                onChange={pickAgentModel}
-              />
-            </span>
+            <input
+              className="cfg-input"
+              value={agentModel}
+              placeholder="deepseek/deepseek-flash"
+              spellCheck={false}
+              disabled={busy === 'agent'}
+              onChange={(e) => setAgentModel(e.target.value)}
+              onBlur={commitAgentModel}
+              onKeyDown={blurOnEnter}
+            />
+          </label>
+          <div className="cfg-presets">
+            <span className="cfg-preset-label">{t('常用预设')}</span>
+            {AGENT_PRESETS.map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={`chip ${agentModel === m ? 'on' : ''}`}
+                disabled={busy === 'agent'}
+                onClick={() => pickAgentPreset(m)}
+              >
+                {m}
+              </button>
+            ))}
           </div>
+          <label className="cfg-row">
+            <span className="cfg-key">{t('上下文长度')}</span>
+            <input
+              className="cfg-input"
+              value={agentContextWindow}
+              placeholder="128000"
+              inputMode="numeric"
+              spellCheck={false}
+              disabled={busy === 'agent'}
+              onChange={(e) => setAgentContextWindow(e.target.value)}
+              onBlur={commitContextWindow}
+              onKeyDown={blurOnEnter}
+            />
+          </label>
+          <label className="cfg-row">
+            <span className="cfg-key">{t('推理模式')}</span>
+            <span className="m-check">
+              <input
+                type="checkbox"
+                checked={agentReasoning}
+                disabled={busy === 'agent'}
+                onChange={(e) => switchReasoning(e.target.checked)}
+              />
+              <span>{t('模型支持思考等级')}</span>
+            </span>
+          </label>
         </div>
+        <details className="cfg-more" open={embeddingOpen} onToggle={(e) => setEmbeddingOpen(e.currentTarget.open)}>
+          <summary>{t('语义记忆向量（可选）')}</summary>
+          <div className="cfg">
+            <label className="cfg-row">
+              <span className="cfg-key">{t('Embedding 模型')}</span>
+              <input
+                className="cfg-input"
+                value={agentEmbeddingModel}
+                placeholder={t('例如 text-embedding-3-small（留空仅关键词检索）')}
+                spellCheck={false}
+                disabled={busy === 'agent'}
+                onChange={(e) => setAgentEmbeddingModel(e.target.value)}
+                onBlur={commitEmbeddingModel}
+                onKeyDown={blurOnEnter}
+              />
+            </label>
+            <label className="cfg-row">
+              <span className="cfg-key">{t('Embedding URL')}</span>
+              <input
+                className="cfg-input"
+                value={agentEmbeddingBaseUrl}
+                placeholder={t('留空则复用上方 Base URL')}
+                spellCheck={false}
+                disabled={busy === 'agent'}
+                onChange={(e) => setAgentEmbeddingBaseUrl(e.target.value)}
+                onBlur={commitEmbeddingBase}
+                onKeyDown={blurOnEnter}
+              />
+            </label>
+            <label className="cfg-row">
+              <span className="cfg-key">{t('Embedding Key')}</span>
+              <input
+                className="cfg-input"
+                type="password"
+                value={agentEmbeddingApiKey}
+                placeholder={agentEmbeddingKeyConfigured ? t('已配置，留空保持不变') : t('留空则同源时复用上方 API key')}
+                autoComplete="off"
+                disabled={busy === 'agent'}
+                onChange={(e) => setAgentEmbeddingApiKey(e.target.value)}
+                onBlur={commitEmbeddingKey}
+                onKeyDown={blurOnEnter}
+              />
+              {agentEmbeddingKeyConfigured && (
+                <button className="cfg-clear" disabled={busy === 'agent'} onClick={() => void saveAgent({ clearAgentEmbeddingApiKey: true })}>
+                  {t('清除')}
+                </button>
+              )}
+            </label>
+          </div>
+        </details>
       </section>
 
       <section className="m-section">

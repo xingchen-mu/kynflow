@@ -393,6 +393,8 @@ export interface Settings {
   agentEmbeddingModel?: string;
   /** Embeddings endpoint when it differs from agentBaseUrl. */
   agentEmbeddingBaseUrl?: string;
+  /** Dedicated embeddings API key is saved. The key itself is never returned. */
+  agentEmbeddingApiKeyConfigured?: boolean;
   agentApiKeyConfigured?: boolean;
   /** Where model downloads come from (see ModelSource). */
   modelSource?: ModelSource;
@@ -834,6 +836,7 @@ export interface AgentEventData {
   usage?: AgentUsage;
   todos?: AgentTodo[];
   taskGraph?: AgentTaskGraph;
+  execution?: AgentView['execution'];
   plan?: boolean;
   context?: AgentContext | null;
   /** The conversation was cleared or another one was opened. */

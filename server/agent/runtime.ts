@@ -231,6 +231,7 @@ interface Session {
   /** The user edited the memory since the model last read it: the next message carries it. */
   memoryNotice?: boolean;
   harnessMemoryCache?: { key: string; hits: MemoryHit[] };
+  lastTaskGraphJson?: string;
 }
 
 /** A batch the agent asked to hear about when it finishes (kept on disk, so a restart does not lose it). */
@@ -741,10 +742,29 @@ export class AgentHub {
     );
   }
 
+  private executionOf(s: Session): NonNullable<AgentView['execution']> {
+    return {
+      runId: s.runId,
+      state: s.controller?.state,
+      sessionGenerationAttempts: s.generationReservations,
+      sessionGenerationLimit: this.sessionGenerationLimit,
+      ...(s.controller ? { runUsage: { ...s.controller.usage } } : {}),
+    };
+  }
+
   async view(projectId: string): Promise<AgentView> {
     const s = await this.session(projectId);
-    return { entries: this.entries(s), running: s.running, usage: s.usage, todos: s.todos, taskGraph: this.reviewGraph(s, (await readBoard(this.deps, projectId)).items), plan: s.plan, context: this.contextOf(s), sessionId: s.sessionId,
-      execution: { runId: s.runId, state: s.controller?.state, sessionGenerationAttempts: s.generationReservations, sessionGenerationLimit: this.sessionGenerationLimit, ...(s.controller ? { runUsage: { ...s.controller.usage } } : {}) } };
+    return {
+      entries: this.entries(s),
+      running: s.running,
+      usage: s.usage,
+      todos: s.todos,
+      taskGraph: this.reviewGraph(s, (await readBoard(this.deps, projectId)).items),
+      plan: s.plan,
+      context: this.contextOf(s),
+      sessionId: s.sessionId,
+      execution: this.executionOf(s),
+    };
   }
 
   async taskGraph(projectId: string): Promise<AgentTaskGraph> {
@@ -756,6 +776,15 @@ export class AgentHub {
     const graph = structuredClone(s.taskGraph);
     const known = new Map(items.map((item) => [item.id, item]));
     for (const task of graph.tasks) task.reviewSignatures = Object.fromEntries(task.acceptanceCriteria.filter((criterion) => criterion.validator?.kind === 'user').map((criterion) => [criterion.id, validationSignature(task, criterion, known)]));
+    return graph;
+  }
+
+  private emitTaskGraph(s: Session, items: CanvasItem[], onlyIfChanged = false): AgentTaskGraph {
+    const graph = this.reviewGraph(s, items);
+    const key = JSON.stringify(graph);
+    if (onlyIfChanged && key === s.lastTaskGraphJson) return graph;
+    s.lastTaskGraphJson = key;
+    this.emit({ projectId: s.projectId, taskGraph: graph, execution: this.executionOf(s) });
     return graph;
   }
 
@@ -830,8 +859,7 @@ export class AgentHub {
     s.taskGraph.revision++;
     s.taskGraph = reconcileTaskGraph(s.taskGraph, board.items);
     await this.save(s);
-    this.emit({ projectId, taskGraph: s.taskGraph });
-    return this.reviewGraph(s, board.items);
+    return this.emitTaskGraph(s, board.items);
   }
 
   /** How full the context was at the last request, against the size at which it is condensed. */
@@ -987,7 +1015,12 @@ export class AgentHub {
       s.planOff = false;
       this.emit({ projectId, plan: false });
       await this.save(s);
-      this.wake(s, t('用户确认了方案，计划模式已关闭。\n按方案开始做；步骤多就先用 update_todos 列出来。'));
+      this.wake(
+        s,
+        this.opts.profile !== 'baseline'
+          ? t('用户确认了方案，计划模式已关闭。\n按方案开始做；多步依赖任务先用 update_task_graph 建立或启动任务图，再用 update_todos 同步面板进度。')
+          : t('用户确认了方案，计划模式已关闭。\n按方案开始做；步骤多就先用 update_todos 列出来。'),
+      );
     }
   }
 
@@ -1061,7 +1094,9 @@ export class AgentHub {
     s.activeSkills = point.activeSkills ?? [];
     s.activeSkillsScope = point.activeSkillsScope;
     await this.save(s);
-    this.emit({ projectId, todos: s.todos, taskGraph: s.taskGraph, context: this.contextOf(s) });
+    const taskGraph = this.reviewGraph(s, restored.items);
+    s.lastTaskGraphJson = JSON.stringify(taskGraph);
+    this.emit({ projectId, todos: s.todos, taskGraph, execution: this.executionOf(s), context: this.contextOf(s) });
     return { text };
   }
 
@@ -1127,6 +1162,13 @@ export class AgentHub {
         s.harnessMemoryCache = undefined;
       }
     }
+  }
+
+  /** Refreshes live task graph state and review signatures after external board edits. */
+  noteBoardChange(projectId: string) {
+    const s = this.live.get(projectId);
+    if (!s || !s.taskGraph.tasks.length) return;
+    void this.syncGraph(s, true).catch((err) => console.error('agent: could not sync task graph after board change', err));
   }
 
   /** The user's edit in the memory page; the assistant reads it with their next message. */
@@ -1365,6 +1407,7 @@ export class AgentHub {
     s.checkpoints = {};
     s.contextStale = false;
     s.harnessMemoryCache = undefined;
+    s.lastTaskGraphJson = undefined;
     s.autoRuns = 0;
     s.calls = [];
   }
@@ -1615,7 +1658,7 @@ export class AgentHub {
           const next = changeTaskGraph(s.taskGraph, action, board.items, this.opts.enhancement === 'legacy', validation);
           s.taskGraph = next;
           await this.save(s);
-          this.emit({ projectId: s.projectId, taskGraph: next });
+          this.emitTaskGraph(s, board.items);
           if (action.action === 'complete' || action.action === 'fail') {
             const task = next.tasks.find((task) => task.id === action.id)!;
             await this.experience.candidate(s.projectId, s.sessionId, task, board.items, s.runId, this.state.model, s.trace.filter((event) => event.runId === s.runId && event.type === 'tool_end' && event.ok).map((event) => event.tool ?? ''), this.deps.tasks.list(board.items.filter((item) => task.outputs.includes(item.id) && item.taskId).map((item) => item.taskId!)).map((task) => task.workflowVersion).filter(Boolean).sort().join('/') || undefined);
@@ -1698,9 +1741,14 @@ export class AgentHub {
   private onTask(t: Task) {
     void this.taskEvents.observe(t).catch((error) => console.error('agent: could not record owned task event', error));
     if (ACTIVE.has(t.status)) return;
-    for (const s of this.live.values()) if (s.trace.some((e) => e.taskIds?.includes(t.id))) {
-      this.traceGeneration(s, t);
-      void this.save(s).catch((err) => console.error('agent: could not save generation trace', err));
+    for (const s of this.live.values()) {
+      if (s.trace.some((e) => e.taskIds?.includes(t.id))) {
+        this.traceGeneration(s, t);
+        void this.save(s).catch((err) => console.error('agent: could not save generation trace', err));
+      }
+      if (s.taskGraph.tasks.length && (t.agentOwner?.projectId === s.projectId || s.trace.some((e) => e.taskIds?.includes(t.id)) || s.taskGraph.tasks.some((task) => ['running', 'reviewing', 'completed'].includes(task.status)))) {
+        void this.syncGraph(s, true).catch((err) => console.error('agent: could not refresh task graph after task end', err));
+      }
     }
     // A wait_for_items call sees the same event and marks its items as seen; let it go first.
     setTimeout(() => this.checkWatches(t.id), 500);
@@ -1782,7 +1830,8 @@ export class AgentHub {
         this.checkRunBudget(s);
         s.controller?.reserve('toolCalls');
         if (GENERATES.has(def.name)) await this.syncGraph(s);
-        if (s.plan && !def.readOnly) throw new Error(t('现在是计划模式，不能执行「{label}」：先用 present_plan 把方案交给用户确认', { label: t(def.label) }));
+        const planAllowed = def.readOnly || (def.name === 'update_task_graph' && (args as Record<string, unknown>)?.action === 'plan');
+        if (s.plan && !planAllowed) throw new Error(t('现在是计划模式，不能执行「{label}」：先用 present_plan 把方案交给用户确认', { label: t(def.label) }));
         const bound = GENERATES.has(def.name) ? this.generationTask(s, (args as Record<string, unknown>).task_id) : undefined;
         const taskBinding = bound ? { id: bound.id, attempt: bound.attempts } : undefined;
         // Three times the same call in a row: the answer will not change, so tell the model to move on.
@@ -1852,8 +1901,9 @@ export class AgentHub {
           throw new Error(compactError(message));
         }
         if (out.approval) this.replaceCards(s, def.name);
-        // A card of the tool's own (video batches) shows the prompts too.
-        if (out.approval && review.length) out.approval.prompts = review;
+        // Cards with prompts (e.g. video batches) let the user review and edit them even in risky mode.
+        const cardPrompts = review.length ? review : def.prompts ? def.prompts(args as Record<string, unknown>).filter((p) => p.text.trim()) : [];
+        if (out.approval && cardPrompts.length) out.approval.prompts = cardPrompts;
         // A new question takes the place of one still open.
         if (out.question) this.skipQuestions(s);
         return {
@@ -1898,7 +1948,7 @@ export class AgentHub {
       lines.push('用户没有选中节点。');
     }
     lines.push(speedNote(this.deps.tasks.list()));
-    if (s.plan) lines.push('现在是计划模式：只读画布、看图、读手册，不出图、不改画布。想清楚后用 present_plan 把完整方案交给用户确认；要用户拍板的先用 ask_user 问。');
+    if (s.plan) lines.push('现在是计划模式：只读画布、看图、读手册，不出图、不改画布（可用 update_task_graph 的 plan 先起草任务图）。想清楚后用 present_plan 把完整方案交给用户确认；要用户拍板的先用 ask_user 问。');
     else if (s.planOff) {
       lines.push('用户关掉了计划模式，可以动手了。');
       s.planOff = false;
@@ -1915,13 +1965,17 @@ export class AgentHub {
     return `<canvas_context selection="${selected.map((i) => i.id).join(',')}">\n${lines.join('\n')}\n</canvas_context>\n\n`;
   }
 
-  private async syncGraph(s: Session) {
+  private async syncGraph(s: Session, emitIfChanged = false) {
+    const sessionId = s.sessionId;
     const board = await readBoard(this.deps, s.projectId);
+    if (s.sessionId !== sessionId) return board;
     const reconciled = reconcileTaskGraph(s.taskGraph, board.items, this.opts.enhancement === 'legacy');
     if (reconciled !== s.taskGraph) {
       s.taskGraph = reconciled;
       await this.save(s);
-      this.emit({ projectId: s.projectId, taskGraph: s.taskGraph });
+      this.emitTaskGraph(s, board.items);
+    } else if (emitIfChanged && s.taskGraph.tasks.length) {
+      this.emitTaskGraph(s, board.items, true);
     }
     return board;
   }
@@ -2072,6 +2126,7 @@ export class AgentHub {
         if (s.generationReservations >= this.sessionGenerationLimit) throw new ToolExecutionError('BUDGET_EXCEEDED', '本次会话的生成提交预算已用完；请报告已有结果并由用户调整方案');
         s.generationReservations++;
         await this.save(s);
+        this.emit({ projectId: s.projectId, execution: this.executionOf(s) });
       },
     }, perform);
   }
@@ -2121,6 +2176,7 @@ export class AgentHub {
     s.runId = nanoid(12);
     const controller = new RunController(s.runId, this.runLimits);
     s.controller = controller;
+    this.emit({ projectId: s.projectId, execution: this.executionOf(s) });
     s.runStartedAt = Date.now();
     const firstText = first.filter((m): m is UserMessage => m.role === 'user').map((m) => textOf(m.content).replace(CONTEXT, '')).join('\n');
     const automatic = first.some((message) => message.role === 'user') && first.filter((message) => message.role === 'user').every((message) => EVENT.test(textOf((message as UserMessage).content)));
@@ -2161,8 +2217,26 @@ export class AgentHub {
       // was accepted into pi's queues; start it before reporting the session idle.
       const queued = drainQueued(s.agent);
       if (queued.length) { s.done = this.run(s, queued); return; }
+      let taskGraph: AgentTaskGraph | undefined;
+      if (s.taskGraph.tasks.length) {
+        const sessionId = s.sessionId;
+        const board = await readBoard(this.deps, s.projectId).catch(() => undefined);
+        if (board && s.sessionId === sessionId) {
+          const reconciled = reconcileTaskGraph(s.taskGraph, board.items, this.opts.enhancement === 'legacy');
+          if (reconciled !== s.taskGraph) {
+            s.taskGraph = reconciled;
+            await this.save(s).catch((err) => console.error('agent: could not save reconciled task graph', err));
+          }
+          const graph = this.reviewGraph(s, board.items);
+          const key = JSON.stringify(graph);
+          if (key !== s.lastTaskGraphJson) {
+            s.lastTaskGraphJson = key;
+            taskGraph = graph;
+          }
+        }
+      }
       s.running = false;
-      this.emit({ projectId: s.projectId, running: false, usage: s.usage });
+      this.emit({ projectId: s.projectId, running: false, usage: s.usage, execution: this.executionOf(s), ...(taskGraph ? { taskGraph } : {}) });
     }
   }
 
@@ -2298,7 +2372,7 @@ export class AgentHub {
         s.done = this.run(s, queued);
       } else {
         s.running = false;
-        this.emit({ projectId, running: false, usage: s.usage });
+        this.emit({ projectId, running: false, usage: s.usage, execution: this.executionOf(s) });
       }
     }
     if (result === 'short') throw new RequestError(t('对话还很短，没有可以整理的较早部分'));

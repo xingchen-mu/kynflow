@@ -1,8 +1,8 @@
-import { ArrowUp, Bell, Box, Bot, Brain, ChevronDown, CircleAlert, CircleCheck, ClipboardList, Copy, FileText, FoldVertical, History, Hourglass, Loader2, MessageSquareText, Music, Pencil, Puzzle, RefreshCw, RotateCcw, Search, Sparkles, Square, SquarePen, StickyNote, Terminal, Trash2, X } from 'lucide-react';
+import { ArrowUp, Bell, Box, Bot, Brain, ChevronDown, CircleAlert, CircleCheck, ClipboardCheck, ClipboardList, Copy, FileText, FoldVertical, History, Hourglass, Loader2, MessageSquareText, Music, Pencil, Puzzle, RefreshCw, RotateCcw, Search, Sparkles, Square, SquarePen, StickyNote, Terminal, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { thumbUrl } from '../../shared/media';
-import type { AgentCommand, AgentContext, AgentEntry, AgentEventData, AgentExtension, AgentQuestion, AgentSessionInfo, AgentStatus, AgentTodo, AgentUsage, AgentTaskGraph, ApprovalMode } from '../../shared/types';
+import type { AgentCommand, AgentContext, AgentEntry, AgentEventData, AgentExtension, AgentQuestion, AgentSessionInfo, AgentStatus, AgentTodo, AgentUsage, AgentTaskGraph, AgentView, ApprovalMode } from '../../shared/types';
 import { builtinCommand, expandCommand, parseCommand } from '../../shared/commands';
 import { ensureVisible, revealItems } from '../canvas/view';
 import { kindLabel } from '../canvas/items';
@@ -15,6 +15,7 @@ import { Markdown } from '../components/Markdown';
 import { Dropdown } from '../components/Dropdown';
 import { lang, t } from '../i18n';
 import { CommandsModal, SlashMenu, type SlashItem, slashItems } from './Commands';
+import { FeedbackModal } from './FeedbackModal';
 import { MemoryModal } from './Memory';
 import { QuestionCard } from './Question';
 import { TaskAcceptance } from './TaskAcceptance';
@@ -57,6 +58,7 @@ interface AgentState {
   draft: string;
   todos: AgentTodo[];
   taskGraph: AgentTaskGraph | null;
+  execution: AgentView['execution'] | null;
   /** Plan mode: the assistant reads and proposes until a plan is accepted. */
   plan: boolean;
   context: AgentContext | null;
@@ -84,6 +86,7 @@ export const useAgent = create<AgentState>(() => ({
   draft: '',
   todos: [],
   taskGraph: null,
+  execution: null,
   plan: false,
   context: null,
   commands: [],
@@ -121,6 +124,7 @@ export async function refreshAgent() {
       usage: view.usage,
       todos: view.todos,
       taskGraph: view.taskGraph ?? null,
+      execution: view.execution ?? null,
       plan: view.plan,
       context: view.context,
       sessionId: view.sessionId,
@@ -135,6 +139,7 @@ export async function refreshAgent() {
       usage: { tokens: 0, cost: 0 },
       todos: [],
       taskGraph: null,
+      execution: null,
       plan: false,
       context: null,
       sessionId: '',
@@ -172,6 +177,7 @@ export function onAgentEvent(e: AgentEventData) {
       usage: { tokens: 0, cost: 0 },
       todos: [],
       taskGraph: null,
+      execution: null,
       plan: false,
       context: null,
       ...(e.sessionId ? { sessionId: e.sessionId } : {}),
@@ -183,7 +189,8 @@ export function onAgentEvent(e: AgentEventData) {
   if (e.running !== undefined) patch.running = e.running;
   if (e.usage) patch.usage = e.usage;
   if (e.todos) patch.todos = e.todos;
-  if (e.taskGraph) { patch.taskGraph = e.taskGraph; void refreshAgent(); }
+  if (e.taskGraph) patch.taskGraph = e.taskGraph;
+  if (e.execution !== undefined) patch.execution = e.execution;
   if (e.plan !== undefined) patch.plan = e.plan;
   if (e.context !== undefined) patch.context = e.context;
   const entry = e.entry;
@@ -774,7 +781,7 @@ function usageText(u: AgentUsage): string {
 }
 
 export function AgentPanel() {
-  const { open, source, status, entries, running, usage, draft, todos, taskGraph, plan, context, commands, condense, sessionId, sessions } = useAgent();
+  const { open, source, status, entries, running, usage, draft, todos, taskGraph, execution, plan, context, commands, condense, sessionId, sessions } = useAgent();
   const projectId = useStore((s) => s.projectId);
   const selection = useStore((s) => s.selection);
   const log = useRef<HTMLDivElement>(null);
@@ -782,6 +789,7 @@ export function AgentPanel() {
   const [active, setActive] = useState(0);
   const [managing, setManaging] = useState(false);
   const [remembering, setRemembering] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [history, setHistory] = useState(false);
   /** Thinking level and approval mode: changed here, saved as soon as they change. */
   const [tuning, setTuning] = useState<{ thinking: string; approval: ApprovalMode } | null>(null);
@@ -813,6 +821,7 @@ export function AgentPanel() {
   }, [entries, running, open]);
 
   const closeMemory = useCallback(() => setRemembering(false), []);
+  const closeFeedback = useCallback(() => setFeedbackOpen(false), []);
   const tune = (patch: { thinking?: string; approval?: ApprovalMode }) => {
     setTuning((v) => v && { ...v, ...patch });
     void api
@@ -864,6 +873,9 @@ export function AgentPanel() {
             )}
             <button className="icon-btn small" title={t('记忆：助手跨对话记住的偏好和决定')} onClick={() => setRemembering(true)} disabled={!projectId}>
               <Brain />
+            </button>
+            <button className="icon-btn small" title={t('经验与运行反馈：确认结果质量以优化工作流排序')} onClick={() => setFeedbackOpen(true)} disabled={!projectId}>
+              <ClipboardCheck />
             </button>
             <button
               className="icon-btn small"
@@ -1055,6 +1067,29 @@ export function AgentPanel() {
               {t('上下文 {n}%', { n: full })}
             </span>
           )}
+          {execution && execution.sessionGenerationLimit > 0 && (execution.sessionGenerationAttempts > 0 || running) && (
+            <span
+              className={`agent-budget ${execution.sessionGenerationAttempts / execution.sessionGenerationLimit >= 0.8 ? 'full' : ''}`}
+              title={
+                execution.runUsage
+                  ? t('本会话已提交 {used}/{limit} 次生成；本轮工具 {calls} 次、模型 {models} 次', {
+                      used: execution.sessionGenerationAttempts,
+                      limit: execution.sessionGenerationLimit,
+                      calls: execution.runUsage.toolCalls,
+                      models: execution.runUsage.modelCalls,
+                    })
+                  : t('本会话已提交 {used}/{limit} 次生成', {
+                      used: execution.sessionGenerationAttempts,
+                      limit: execution.sessionGenerationLimit,
+                    })
+              }
+            >
+              {t('生成 {used}/{limit}', {
+                used: execution.sessionGenerationAttempts,
+                limit: execution.sessionGenerationLimit,
+              })}
+            </span>
+          )}
           {running && <span className="agent-hint">{t('工作中，可以继续补充要求')}</span>}
           {running && (
             <button className="btn ghost small" onClick={() => void stop()}>
@@ -1070,6 +1105,7 @@ export function AgentPanel() {
       )}
 
       {remembering && projectId && <MemoryModal projectId={projectId} onClose={closeMemory} />}
+      {feedbackOpen && projectId && <FeedbackModal projectId={projectId} sessionId={sessionId} onClose={closeFeedback} />}
       {managing && <CommandsModal onClose={() => setManaging(false)} onSaved={(list) => useAgent.setState({ commands: list })} />}
     </div>
   );

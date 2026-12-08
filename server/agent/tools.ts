@@ -371,11 +371,16 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
   };
 
   const launchVideos = async (payload: Json, ctx: ToolContext): Promise<ToolOutput> => {
-    const { quality, jobs, since } = payload as { quality: '480p' | '720p'; jobs: { prompt: string; frames: string[]; duration: number; name: string | null }[]; since?: number };
+    const { quality, jobs, since } = payload as {
+      quality: '480p' | '720p';
+      jobs: { prompt: string; frames: string[]; duration: number; name: string | null; retryOf?: string }[];
+      since?: number;
+    };
     assertStable(jobs);
     const p = await readBoard(deps, ctx.projectId);
     const redone: string[] = [];
     const batch: BatchJob[] = jobs.map((j) => {
+      const retry = j.retryOf ? retryTarget(p, j.retryOf) : undefined;
       const frames = findItems(p, j.frames).map((f) => {
         const newer = since ? redoneVersion(p.items, f, since, (i) => stateOf(deps, i).done) : undefined;
         if (newer) redone.push(`${f.name}：\`${f.id}\` → \`${newer.id}\``);
@@ -387,6 +392,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         request: { op: 'video.generate', model: 'minimax', prompt: j.prompt, aspect: 'auto', quality, duration: j.duration, images: media.map((m) => m.id) },
         inputs: frames,
         name: j.name ?? undefined,
+        ...(retry ? { retryOf: retry.id } : {}),
         // Same height as its frame, so the storyboard keeps one row per shot.
         size: { w: Math.round(first.h * (media[0].width / media[0].height)), h: first.h },
       };
@@ -654,14 +660,14 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
       },
     }),
 
-    tool<{ prompt: string; model?: VideoModel; image_ids?: string[]; aspect?: string; quality?: '480p' | '720p'; duration?: number; count?: number; name?: string }>({
+    tool<{ prompt: string; model?: VideoModel; image_ids?: string[]; aspect?: string; quality?: '480p' | '720p'; duration?: number; count?: number; name?: string; retry_of?: string }>({
       name: 'generate_video',
       label: msg('生成视频'),
       description:
         '用 MiniMax H3 在画布上生成带音频的视频，提交后立刻返回新节点 id，不等结果。很慢：一段要几分钟，具体按这台服务器的实测速度算（面板里写在 <canvas_context>，外部 agent 用 get_context 查），GPU 一次只跑一个任务。' +
         'minimax（默认）：image_ids 可传 0–2 张，第 1 张是首帧、第 2 张是尾帧，不传就是纯文生视频。' +
         'minimax-ref（多图参考）：image_ids 传 1–9 张参考图（人物、场景、道具、分镜），提示词里用 @图1、@图2 指代。' +
-        '提示词写动作、镜头运动、对白和声音，不要只重复画面内容。',
+        '提示词写动作、镜头运动、对白和声音，不要只重复画面内容。重做检查不通过的视频节点时传 retry_of=<那个节点 id>（次数记在它身上）。',
       parameters: {
         type: 'object',
         properties: {
@@ -673,6 +679,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
           duration: { type: 'integer', enum: VIDEO_DURATIONS, description: '秒数，默认 5' },
           count: { type: 'integer', minimum: 1, maximum: 2, description: '默认 1' },
           name: { type: 'string', description: '节点名称（可选）' },
+          retry_of: { type: 'string', description: '重做的来源：检查不通过的那个视频节点 id（可选）' },
         },
         required: ['prompt'],
       },
@@ -698,7 +705,8 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
           images: media.map((m) => m.id),
         };
         const count = Math.min(2, Math.max(1, Math.round(args.count ?? 1)));
-        const { items, error } = await launch(deps, writer, ctx.projectId, { request, count, inputs: frames, name: args.name, view: ctx.view });
+        const retry = args.retry_of ? retryTarget(p, args.retry_of) : undefined;
+        const { items, error } = await launch(deps, writer, ctx.projectId, { request, count, inputs: frames, name: args.name, retryOf: retry?.id, view: ctx.view });
         return {
           text: `已提交 ${items.length} 段 ${duration} 秒视频，新节点：${items.map((i) => `\`${i.id}\``).join(' ')}。预计 GPU ${roughly(videoEstimate(deps.tasks.list(), request.quality, items.map(() => duration)).seconds)}（前面有排队任务会更久）。${error ? `另有 ${count - items.length} 段提交失败：${error}` : ''}`,
           summary: t('{n} 段已提交（{duration} 秒）', { n: items.length, duration }),
@@ -1065,11 +1073,11 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
       },
     }),
 
-    tool<{ jobs: { prompt: string; first_frame_id: string; last_frame_id?: string; duration?: number; name?: string }[]; quality?: '480p' | '720p' }>({
+    tool<{ jobs: { prompt: string; first_frame_id: string; last_frame_id?: string; duration?: number; name?: string; retry_of?: string }[]; quality?: '480p' | '720p' }>({
       name: 'batch_generate_videos',
       label: msg('批量出视频'),
       description:
-        `一次提交多段图生视频（MiniMax H3，最多 ${MAX_BATCH} 段），每段从自己的首帧图开始，可选尾帧；视频放在首帧右边。` +
+        `一次提交多段图生视频（MiniMax H3，最多 ${MAX_BATCH} 段），每段从自己的首帧图开始，可选尾帧；视频放在首帧右边。重做检查不通过的某一段时在该条传 retry_of=<那个节点 id>。` +
         '提交前会做稳定性预检：同一段里既有精细手部动作或大幅动作、又有复杂运镜（两种以上的运镜，或环绕、手持、快速摇移）会被直接拒收，按提示拆镜头或改成固定机位。' +
         (host === 'panel'
           ? '这一步很耗 GPU，会先在面板上请用户确认：调用后告诉用户在等他确认，然后结束这一轮；用户确认后会自动提交，全部结束时你会收到通知。' +
@@ -1090,6 +1098,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
                 last_frame_id: { type: 'string', description: '尾帧图片节点 id（可选）' },
                 duration: { type: 'integer', enum: VIDEO_DURATIONS, description: '秒数，默认 5；镜头短也生成 5 秒，剪辑时再裁' },
                 name: { type: 'string', description: '节点名称，如 S01' },
+                retry_of: { type: 'string', description: '重做的来源：检查不通过的那个视频节点 id（可选）' },
               },
               required: ['prompt', 'first_frame_id'],
             },
@@ -1108,7 +1117,14 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         const jobs = args.jobs.slice(0, MAX_BATCH).map((j) => {
           const frames = findItems(p, [j.first_frame_id, ...(j.last_frame_id ? [j.last_frame_id] : [])]);
           inputMedia(deps, frames, 'image');
-          return { prompt: j.prompt, frames: frames.map((f) => f.id), duration: snapDuration(j.duration), name: j.name ?? null };
+          const retry = j.retry_of ? retryTarget(p, j.retry_of) : undefined;
+          return {
+            prompt: j.prompt,
+            frames: frames.map((f) => f.id),
+            duration: snapDuration(j.duration),
+            name: j.name ?? null,
+            ...(retry ? { retryOf: retry.id } : {}),
+          };
         });
         const seconds = jobs.reduce((n, j) => n + j.duration, 0);
         const since = Date.now();
@@ -1202,7 +1218,7 @@ export function canvasTools(deps: CanvasDeps, writer: ResultWriter, host: ToolHo
         '看过结果之后，把结论写回节点：verdict 是 pass 或 fail；fail 时 reason 从这些里选：' +
         REVIEW_REASONS.map((r) => `${r}（${REASON_LABEL[r]}）`).join('、') +
         '，note 一句话写清哪里不对。结论留在节点上，之后的对话里 read_board 也看得到。' +
-        `不通过的重做时，在 generate_image、batch_generate_images、run_workflow 里带 retry_of=<这个节点的 id>：每个结果最多重做 ${RETRY_LIMIT} 次；` +
+        `不通过的重做时，在 generate_image、batch_generate_images、generate_video、batch_generate_videos、run_workflow 里带 retry_of=<这个节点的 id>：每个结果最多重做 ${RETRY_LIMIT} 次；` +
         '预算用完还不行，就用 ask_user 把原因和选项交给用户，不要自己再试。',
       parameters: {
         type: 'object',

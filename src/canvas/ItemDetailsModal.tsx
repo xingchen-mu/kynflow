@@ -4,6 +4,7 @@ import type { CanvasItem, TaskRequest } from '../../shared/types';
 import { inputIds, kindLabel } from './items';
 import { Modal } from '../components/Modal';
 import { select, toast, useStore } from '../store';
+import { CriticSummary } from '../review/CriticSummary';
 import { t } from '../i18n';
 
 function operation(request: TaskRequest): string {
@@ -100,6 +101,30 @@ export function ItemDetailsModal({ itemId }: { itemId: string }) {
         <section className="m-section">
           <div className="m-label">{item.kind === 'prompt' ? t('提示词') : t('文本内容')}</div>
           <div className="detail-prompt">{item.text || t('空文本')}</div>
+        </section>
+      )}
+
+      {item.critic && (
+        <section className="m-section">
+          <CriticSummary critic={item.critic} />
+        </section>
+      )}
+
+      {item.review && (
+        <section className="m-section">
+          <div className="m-label">{t('结果结论')}</div>
+          <div className="detail-rows">
+            <div className="lb-row">
+              <span>{t('结果结论')}</span>
+              <span>{item.review.verdict === 'pass' ? t('通过') : t('不通过')}</span>
+            </div>
+            {item.review.note && (
+              <div className="lb-row">
+                <span>{t('备注')}</span>
+                <span>{item.review.note}</span>
+              </div>
+            )}
+          </div>
         </section>
       )}
     </Modal>

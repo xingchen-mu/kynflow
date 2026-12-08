@@ -5,6 +5,7 @@ import type {
   AgentMemories,
   AgentSessionList,
   AgentStatus,
+  AgentTaskGraph,
   AgentView,
   AssetInfo,
   Capabilities,
@@ -335,6 +336,24 @@ export const demoApi = {
   },
   async approveAgent(): Promise<{ ok: true }> {
     return { ok: true };
+  },
+  async taskFeedback(): Promise<never> {
+    throw offline();
+  },
+  async agentTaskGraph(): Promise<AgentTaskGraph> {
+    return { version: 1, revision: 0, objective: '', tasks: [] };
+  },
+  async agentExperiences() {
+    return [];
+  },
+  async confirmAgentExperience(): Promise<never> {
+    throw offline();
+  },
+  async agentTraces() {
+    return [];
+  },
+  async traceFeedback(): Promise<never> {
+    throw offline();
   },
 
   async modelInstall(): Promise<ModelInstallInfo> {

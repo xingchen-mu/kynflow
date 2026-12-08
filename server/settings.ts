@@ -1,10 +1,11 @@
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { APPROVAL_MODES, type ApprovalMode, type ModelSource, type Settings } from '../shared/types.ts';
 import { config } from './config.ts';
 import { isLang } from '../shared/i18n.ts';
 import { setServerLang, t } from './i18n.ts';
 import { MIRROR, OFFICIAL } from './models/sources.ts';
+import { writeJson } from './persistence/json.ts';
 
 export interface AgentConfig {
   model: string;
@@ -40,11 +41,20 @@ export interface ModelDownloadConfig {
 const MODEL_SOURCES: readonly ModelSource[] = ['auto', 'huggingface', 'hf-mirror', 'custom'];
 export const isModelSource = (v: unknown): v is ModelSource => MODEL_SOURCES.includes(v as ModelSource);
 
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
 /** Settings changed in the app (data/settings.json); .env only supplies the defaults. */
 export class SettingsStore {
   private readonly file = join(config.dataDir, 'settings.json');
   value: Settings = { comfyUrl: config.comfyUrl };
   private agentApiKey?: string;
+  private agentEmbeddingApiKey?: string;
   private hfToken?: string;
 
   async init() {
@@ -63,8 +73,9 @@ export class SettingsStore {
       if (typeof saved.agentEmbeddingBaseUrl === 'string' && saved.agentEmbeddingBaseUrl.trim()) this.value.agentEmbeddingBaseUrl = saved.agentEmbeddingBaseUrl.trim();
       if (isModelSource(saved.modelSource)) this.value.modelSource = saved.modelSource;
       if (typeof saved.modelEndpoint === 'string' && saved.modelEndpoint.trim()) this.value.modelEndpoint = saved.modelEndpoint.trim();
-      const raw = saved as Partial<Settings> & { agentApiKey?: unknown; hfToken?: unknown };
+      const raw = saved as Partial<Settings> & { agentApiKey?: unknown; agentEmbeddingApiKey?: unknown; hfToken?: unknown };
       if (typeof raw.agentApiKey === 'string' && raw.agentApiKey.trim()) this.agentApiKey = raw.agentApiKey.trim();
+      if (typeof raw.agentEmbeddingApiKey === 'string' && raw.agentEmbeddingApiKey.trim()) this.agentEmbeddingApiKey = raw.agentEmbeddingApiKey.trim();
       if (typeof raw.hfToken === 'string' && raw.hfToken.trim()) this.hfToken = raw.hfToken.trim();
     } catch {
       /* defaults */
@@ -134,8 +145,15 @@ export class SettingsStore {
     const reasoning = this.value.agentReasoning ?? process.env.AGENT_REASONING === '1';
     const embeddingModel = this.value.agentEmbeddingModel?.trim() || process.env.AGENT_EMBEDDING_MODEL?.trim() || undefined;
     const embeddingBaseUrl = this.value.agentEmbeddingBaseUrl?.trim() || process.env.AGENT_EMBEDDING_BASE_URL?.trim() || undefined;
+    const embeddingApiKey = this.agentEmbeddingApiKey || process.env.AGENT_EMBEDDING_API_KEY?.trim() || undefined;
+    const resolvedEmbeddingKey =
+      embeddingApiKey ?? (baseUrl !== undefined && (!embeddingBaseUrl || sameOrigin(embeddingBaseUrl, baseUrl)) ? apiKey : undefined);
     const embedding = embeddingModel
-      ? { model: embeddingModel, ...(embeddingBaseUrl || baseUrl ? { baseUrl: embeddingBaseUrl ?? baseUrl } : {}), ...(apiKey ? { apiKey } : {}) }
+      ? {
+          model: embeddingModel,
+          ...(embeddingBaseUrl || baseUrl ? { baseUrl: embeddingBaseUrl ?? baseUrl } : {}),
+          ...(resolvedEmbeddingKey ? { apiKey: resolvedEmbeddingKey } : {}),
+        }
       : undefined;
     // Every model the app targets takes images, so there is no switch for it.
     return { model, baseUrl, apiKey, vision: true, thinking, approvalMode, contextWindow, reasoning, ...(embedding ? { embedding } : {}) };
@@ -154,6 +172,8 @@ export class SettingsStore {
     /** Empty clears it: search falls back to keywords. */
     embeddingModel?: string;
     embeddingBaseUrl?: string;
+    embeddingApiKey?: string;
+    clearEmbeddingApiKey?: boolean;
   }) {
     if (patch.model !== undefined) {
       const model = patch.model.trim();
@@ -186,6 +206,8 @@ export class SettingsStore {
     }
     if (patch.clearApiKey) this.agentApiKey = undefined;
     if (patch.apiKey?.trim()) this.agentApiKey = patch.apiKey.trim();
+    if (patch.clearEmbeddingApiKey) this.agentEmbeddingApiKey = undefined;
+    if (patch.embeddingApiKey?.trim()) this.agentEmbeddingApiKey = patch.embeddingApiKey.trim();
     this.updateAgentKeyStatus();
     await this.persist();
     return this.value;
@@ -193,16 +215,21 @@ export class SettingsStore {
 
   private updateAgentKeyStatus() {
     this.value.agentApiKeyConfigured = Boolean(this.agentApiKey || process.env.AGENT_API_KEY?.trim());
+    this.value.agentEmbeddingApiKeyConfigured = Boolean(this.agentEmbeddingApiKey || process.env.AGENT_EMBEDDING_API_KEY?.trim());
   }
 
   private async persist() {
-    const saved: Partial<Settings> & { agentApiKey?: string; hfToken?: string } = {
-      ...this.value, ...(this.agentApiKey ? { agentApiKey: this.agentApiKey } : {}), ...(this.hfToken ? { hfToken: this.hfToken } : {}),
-    };
-    // Follow the host's current port after a restart, unless the user chose another executor.
-    if (saved.comfyUrl === process.env.KYNFLOW_HOST_COMFY_URL) delete saved.comfyUrl;
-    await writeFile(`${this.file}.tmp`, JSON.stringify(saved, null, 1));
-    await rename(`${this.file}.tmp`, this.file);
+    await writeJson(this.file, () => {
+      const saved: Partial<Settings> & { agentApiKey?: string; agentEmbeddingApiKey?: string; hfToken?: string } = {
+        ...this.value,
+        ...(this.agentApiKey ? { agentApiKey: this.agentApiKey } : {}),
+        ...(this.agentEmbeddingApiKey ? { agentEmbeddingApiKey: this.agentEmbeddingApiKey } : {}),
+        ...(this.hfToken ? { hfToken: this.hfToken } : {}),
+      };
+      // Follow the host's current port after a restart, unless the user chose another executor.
+      if (saved.comfyUrl === process.env.KYNFLOW_HOST_COMFY_URL) delete saved.comfyUrl;
+      return saved;
+    });
   }
 }
 
