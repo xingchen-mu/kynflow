@@ -403,11 +403,24 @@ function matchScore(text: string, words: string[], pinned: boolean): number {
 const semanticScore = (sim: number | undefined) => (sim === undefined ? 0 : Math.max(0, sim) * SEMANTIC_WEIGHT);
 
 export class MemoryStore {
+  private readonly locks = new Map<string, Promise<unknown>>();
+
   constructor(
     private readonly dir: string,
     /** Optional: finds memory by meaning as well as by words. Without it search stays keyword-only. */
     private readonly embedder?: Embedder,
   ) {}
+
+  private serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tail = next.catch(() => {});
+    this.locks.set(key, tail);
+    void tail.finally(() => {
+      if (this.locks.get(key) === tail) this.locks.delete(key);
+    });
+    return next;
+  }
 
   private file(scope: MemoryScope, ownerId: string) {
     if (scope === 'user') return join(this.dir, 'memory-user.json');
@@ -462,66 +475,68 @@ export class MemoryStore {
   async replace(scope: MemoryScope, projectId: string, memory: unknown): Promise<AgentMemory> {
     const given = memory as Partial<AgentMemory> | undefined;
     if (!given || !Array.isArray(given.entries)) throw new RequestError(t('请求格式错误'));
-    const before = await this.read(scope, projectId);
-    const now = Date.now();
-    const entities =
-      scope === 'user' ? [] : checkEntities(Array.isArray(given.entities) ? given.entities : before.entities, before.entities);
-    const entries: MemoryEntry[] = [];
-    const seen = new Set<string>();
-    for (const raw of given.entries) {
-      const text = String(raw?.text ?? '').trim();
-      if (!text) continue;
-      const old = before.entries.find((e) => e.id === raw?.id && !seen.has(e.id));
-      const type = raw?.type ?? old?.type ?? MEMORY_TYPES[scope][0];
-      if (!MEMORY_TYPES[scope].includes(type as MemoryType)) {
-        throw new RequestError(t('这个作用域不支持类型 {type}；可用：{list}', { type, list: MEMORY_TYPES[scope].join('、') }));
+    return this.serialized(this.file(scope, projectId), async () => {
+      const before = await this.read(scope, projectId);
+      const now = Date.now();
+      const entities =
+        scope === 'user' ? [] : checkEntities(Array.isArray(given.entities) ? given.entities : before.entities, before.entities);
+      const entries: MemoryEntry[] = [];
+      const seen = new Set<string>();
+      for (const raw of given.entries!) {
+        const text = String(raw?.text ?? '').trim();
+        if (!text) continue;
+        const old = before.entries.find((e) => e.id === raw?.id && !seen.has(e.id));
+        const type = raw?.type ?? old?.type ?? MEMORY_TYPES[scope][0];
+        if (!MEMORY_TYPES[scope].includes(type as MemoryType)) {
+          throw new RequestError(t('这个作用域不支持类型 {type}；可用：{list}', { type, list: MEMORY_TYPES[scope].join('、') }));
+        }
+        const why = String(raw?.why ?? '').trim() || undefined;
+        if (text.length + (why?.length ?? 0) > ENTRY_CHARS) throw new RequestError(t('一条记忆不超过 {n} 字', { n: ENTRY_CHARS }));
+        const pinned = Boolean(raw?.pinned ?? old?.pinned);
+        const archived = Boolean(raw?.archived ?? old?.archived);
+        const entityId =
+          typeof raw?.entityId === 'string' && entities.some((e) => e.id === raw.entityId && isActiveEntity(e))
+            ? raw.entityId
+            : undefined;
+        const changed =
+          !old ||
+          old.text !== text ||
+          (old.why ?? '') !== (why ?? '') ||
+          old.type !== type ||
+          Boolean(old.pinned) !== pinned ||
+          Boolean(old.archived) !== archived ||
+          (old.entityId ?? '') !== (entityId ?? '');
+        const id = old?.id ?? `m${nanoid(6)}`;
+        const stillActive = !archived && !old?.invalidAt;
+        seen.add(id);
+        entries.push({
+          id,
+          type: type as MemoryType,
+          text,
+          ...(why ? { why } : {}),
+          ...(entityId ? { entityId } : {}),
+          at: old ? (changed ? now : old.at) : now,
+          by: old ? (changed ? 'user' : old.by) : 'user',
+          ...(old?.validAt ? { validAt: old.validAt } : stillActive ? { validAt: now } : {}),
+          ...(old?.invalidAt ? { invalidAt: old.invalidAt } : {}),
+          ...(old?.supersededBy ? { supersededBy: old.supersededBy } : {}),
+          ...(archived ? { archived: true } : {}),
+          ...(pinned ? { pinned: true } : {}),
+          ...(old?.source ? { source: old.source } : changed ? { source: { kind: 'user' as const } } : {}),
+          confidence: changed ? 1 : (old?.confidence ?? 1),
+          ...(old?.lastUsedAt ? { lastUsedAt: old.lastUsedAt } : {}),
+          ...(old?.useCount ? { useCount: old.useCount } : {}),
+        });
       }
-      const why = String(raw?.why ?? '').trim() || undefined;
-      if (text.length + (why?.length ?? 0) > ENTRY_CHARS) throw new RequestError(t('一条记忆不超过 {n} 字', { n: ENTRY_CHARS }));
-      const pinned = Boolean(raw?.pinned ?? old?.pinned);
-      const archived = Boolean(raw?.archived ?? old?.archived);
-      const entityId =
-        typeof raw?.entityId === 'string' && entities.some((e) => e.id === raw.entityId && isActiveEntity(e))
-          ? raw.entityId
-          : undefined;
-      const changed =
-        !old ||
-        old.text !== text ||
-        (old.why ?? '') !== (why ?? '') ||
-        old.type !== type ||
-        Boolean(old.pinned) !== pinned ||
-        Boolean(old.archived) !== archived ||
-        (old.entityId ?? '') !== (entityId ?? '');
-      const id = old?.id ?? `m${nanoid(6)}`;
-      const stillActive = !archived && !old?.invalidAt;
-      seen.add(id);
-      entries.push({
-        id,
-        type: type as MemoryType,
-        text,
-        ...(why ? { why } : {}),
-        ...(entityId ? { entityId } : {}),
-        at: old ? (changed ? now : old.at) : now,
-        by: old ? (changed ? 'user' : old.by) : 'user',
-        ...(old?.validAt ? { validAt: old.validAt } : stillActive ? { validAt: now } : {}),
-        ...(old?.invalidAt ? { invalidAt: old.invalidAt } : {}),
-        ...(old?.supersededBy ? { supersededBy: old.supersededBy } : {}),
-        ...(archived ? { archived: true } : {}),
-        ...(pinned ? { pinned: true } : {}),
-        ...(old?.source ? { source: old.source } : changed ? { source: { kind: 'user' as const } } : {}),
-        confidence: changed ? 1 : (old?.confidence ?? 1),
-        ...(old?.lastUsedAt ? { lastUsedAt: old.lastUsedAt } : {}),
-        ...(old?.useCount ? { useCount: old.useCount } : {}),
-      });
-    }
-    if (activeSize(entries) > MEMORY_LIMIT[scope]) {
-      throw new RequestError(
-        t('记忆太长了（{size}/{limit} 字），删掉或合并一些', { size: activeSize(entries), limit: MEMORY_LIMIT[scope] }),
-      );
-    }
-    const next = { auto: given.auto !== false, entries, entities };
-    await this.write(scope, projectId, next);
-    return next;
+      if (activeSize(entries) > MEMORY_LIMIT[scope]) {
+        throw new RequestError(
+          t('记忆太长了（{size}/{limit} 字），删掉或合并一些', { size: activeSize(entries), limit: MEMORY_LIMIT[scope] }),
+        );
+      }
+      const next = { auto: given.auto !== false, entries, entities };
+      await this.write(scope, projectId, next);
+      return next;
+    });
   }
 
   /**
@@ -546,150 +561,152 @@ export class MemoryStore {
         continue;
       }
       const owner = scope === 'series' ? seriesId! : projectId;
-      const memory = await this.read(scope, owner);
-      const where = scope === 'board' ? t('画布记忆') : scope === 'series' ? t('系列记忆') : t('用户偏好');
-      const entries = [...memory.entries];
-      let changed = false;
-      /** An entity an entry may hang off; `false` when the id is unknown, so the op is refused. */
-      const entityFor = (wanted: string | undefined): string | undefined | false => {
-        const id = wanted?.trim();
-        if (!id) return undefined;
-        if (scope === 'user' || !memory.entities.some((e) => e.id === id && isActiveEntity(e))) return false;
-        return id;
-      };
-      for (const op of mine) {
-        const now = Date.now();
-        if (!memory.auto && !op.requestedByUser && op.action !== 'delete') {
-          refused.push(t('{where}：用户关掉了自动记忆；只有用户明确要求时才能写入', { where }));
-          continue;
-        }
-        if (op.action === 'delete') {
-          const at = entries.findIndex((e) => e.id === op.id);
-          if (at < 0) {
-            refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
+      await this.serialized(this.file(scope, owner), async () => {
+        const memory = await this.read(scope, owner);
+        const where = scope === 'board' ? t('画布记忆') : scope === 'series' ? t('系列记忆') : t('用户偏好');
+        const entries = [...memory.entries];
+        let changed = false;
+        /** An entity an entry may hang off; `false` when the id is unknown, so the op is refused. */
+        const entityFor = (wanted: string | undefined): string | undefined | false => {
+          const id = wanted?.trim();
+          if (!id) return undefined;
+          if (scope === 'user' || !memory.entities.some((e) => e.id === id && isActiveEntity(e))) return false;
+          return id;
+        };
+        for (const op of mine) {
+          const now = Date.now();
+          if (!memory.auto && !op.requestedByUser && op.action !== 'delete') {
+            refused.push(t('{where}：用户关掉了自动记忆；只有用户明确要求时才能写入', { where }));
             continue;
           }
-          if (!isActiveMemory(entries[at])) {
-            refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
+          if (op.action === 'delete') {
+            const at = entries.findIndex((e) => e.id === op.id);
+            if (at < 0) {
+              refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
+              continue;
+            }
+            if (!isActiveMemory(entries[at])) {
+              refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
+              continue;
+            }
+            entries[at] = { ...entries[at], archived: true, invalidAt: now };
+            done.push(t('删掉了{where}「{text}」', { where, text: entries[at].text }));
+            changed = true;
             continue;
           }
-          entries[at] = { ...entries[at], archived: true, invalidAt: now };
-          done.push(t('删掉了{where}「{text}」', { where, text: entries[at].text }));
-          changed = true;
-          continue;
-        }
-        const text = op.text?.trim() ?? '';
-        const why = op.why?.trim() || undefined;
-        if (!text) {
-          refused.push(t('text 不能是空的'));
-          continue;
-        }
-        if (text.length + (why?.length ?? 0) > ENTRY_CHARS) {
-          refused.push(t('「{text}…」太长了：一条不超过 {n} 字，拆开或写短一些', { text: text.slice(0, 20), n: ENTRY_CHARS }));
-          continue;
-        }
-        const type = op.type && MEMORY_TYPES[scope].includes(op.type) ? op.type : undefined;
-        if (op.type && !type) {
-          refused.push(t('这个作用域不支持类型 {type}；可用：{list}', { type: op.type, list: MEMORY_TYPES[scope].join('、') }));
-          continue;
-        }
-        if (op.action === 'update') {
-          const at = entries.findIndex((e) => e.id === op.id);
-          if (at < 0) {
-            refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
+          const text = op.text?.trim() ?? '';
+          const why = op.why?.trim() || undefined;
+          if (!text) {
+            refused.push(t('text 不能是空的'));
             continue;
           }
-          const old = entries[at];
-          if (!isActiveMemory(old)) {
-            refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
+          if (text.length + (why?.length ?? 0) > ENTRY_CHARS) {
+            refused.push(t('「{text}…」太长了：一条不超过 {n} 字，拆开或写短一些', { text: text.slice(0, 20), n: ENTRY_CHARS }));
             continue;
           }
-          const entityId = op.entityId === undefined ? old.entityId : entityFor(op.entityId);
+          const type = op.type && MEMORY_TYPES[scope].includes(op.type) ? op.type : undefined;
+          if (op.type && !type) {
+            refused.push(t('这个作用域不支持类型 {type}；可用：{list}', { type: op.type, list: MEMORY_TYPES[scope].join('、') }));
+            continue;
+          }
+          if (op.action === 'update') {
+            const at = entries.findIndex((e) => e.id === op.id);
+            if (at < 0) {
+              refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
+              continue;
+            }
+            const old = entries[at];
+            if (!isActiveMemory(old)) {
+              refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
+              continue;
+            }
+            const entityId = op.entityId === undefined ? old.entityId : entityFor(op.entityId);
+            if (entityId === false) {
+              refused.push(t('{where}里没有这个设定条目 {id}', { where, id: op.entityId ?? '' }));
+              continue;
+            }
+            if (old.text === text && (old.why ?? '') === (why ?? '') && (!type || old.type === type) && (old.entityId ?? '') === (entityId ?? '')) continue;
+            const snapshot = entries.map((e) => ({ ...e, ...(e.source ? { source: { ...e.source } } : {}) }));
+            const entry: MemoryEntry = {
+              id: `m${nanoid(6)}`,
+              type: type ?? old.type,
+              text,
+              ...(why ? { why } : {}),
+              ...(entityId ? { entityId } : {}),
+              at: now,
+              validAt: now,
+              ...(old.pinned ? { pinned: true } : {}),
+              source,
+              confidence: confidenceOf(op.confidence, source.kind),
+              by: 'assistant',
+            };
+            entries[at] = { ...old, invalidAt: now, supersededBy: entry.id };
+            entries.push(entry);
+            const archived = makeRoom(entries, scope, new Set([entry.id]), now);
+            if (activeSize(entries) > MEMORY_LIMIT[scope]) {
+              entries.splice(0, entries.length, ...snapshot);
+              refused.push(t('{where}满了（上限 {n} 字）：先合并或删掉不再需要的', { where, n: MEMORY_LIMIT[scope] }));
+              continue;
+            }
+            done.push(t('更新了{where}「{text}」', { where, text }));
+            if (archived.length) done.push(t('{where}已满，归档了 {n} 条旧记忆', { where, n: archived.length }));
+            changed = true;
+            continue;
+          }
+          const entityId = entityFor(op.entityId);
           if (entityId === false) {
             refused.push(t('{where}里没有这个设定条目 {id}', { where, id: op.entityId ?? '' }));
             continue;
           }
-          if (old.text === text && (old.why ?? '') === (why ?? '') && (!type || old.type === type) && (old.entityId ?? '') === (entityId ?? '')) continue;
+          if (entries.some((e) => isActiveMemory(e) && same(e.text, text))) continue;
+          // Near-duplicates are not stacked: the same thing is skipped, a change is pointed at update.
+          const nearby = entries
+            .filter((e) => isActiveMemory(e) && (e.entityId ?? '') === (entityId ?? ''))
+            .map((e) => ({ entry: e, sim: memorySimilarity(e.text, text) }))
+            .sort((a, b) => b.sim - a.sim)[0];
+          if (nearby && nearby.sim >= SAME_TEXT) continue;
+          if (nearby && nearby.sim >= NEAR_TEXT) {
+            refused.push(
+              t('{where}里已有相近的一条「{text}」：用 update 改它（id {id}），不要新增', {
+                where,
+                text: clip(nearby.entry.text, 20),
+                id: nearby.entry.id,
+              }),
+            );
+            continue;
+          }
           const snapshot = entries.map((e) => ({ ...e, ...(e.source ? { source: { ...e.source } } : {}) }));
           const entry: MemoryEntry = {
             id: `m${nanoid(6)}`,
-            type: type ?? old.type,
+            type: type ?? MEMORY_TYPES[scope][0],
             text,
             ...(why ? { why } : {}),
             ...(entityId ? { entityId } : {}),
             at: now,
             validAt: now,
-            ...(old.pinned ? { pinned: true } : {}),
             source,
             confidence: confidenceOf(op.confidence, source.kind),
             by: 'assistant',
           };
-          entries[at] = { ...old, invalidAt: now, supersededBy: entry.id };
           entries.push(entry);
           const archived = makeRoom(entries, scope, new Set([entry.id]), now);
           if (activeSize(entries) > MEMORY_LIMIT[scope]) {
             entries.splice(0, entries.length, ...snapshot);
-            refused.push(t('{where}满了（上限 {n} 字）：先合并或删掉不再需要的', { where, n: MEMORY_LIMIT[scope] }));
+            refused.push(
+              t('{where}满了（上限 {n} 字）：先合并或删掉不再需要的，再记「{text}」', {
+                where,
+                n: MEMORY_LIMIT[scope],
+                text: text.slice(0, 20),
+              }),
+            );
             continue;
           }
-          done.push(t('更新了{where}「{text}」', { where, text }));
+          done.push(t('记住了{where}「{text}」', { where, text }));
           if (archived.length) done.push(t('{where}已满，归档了 {n} 条旧记忆', { where, n: archived.length }));
           changed = true;
-          continue;
         }
-        const entityId = entityFor(op.entityId);
-        if (entityId === false) {
-          refused.push(t('{where}里没有这个设定条目 {id}', { where, id: op.entityId ?? '' }));
-          continue;
-        }
-        if (entries.some((e) => isActiveMemory(e) && same(e.text, text))) continue;
-        // Near-duplicates are not stacked: the same thing is skipped, a change is pointed at update.
-        const nearby = entries
-          .filter((e) => isActiveMemory(e) && (e.entityId ?? '') === (entityId ?? ''))
-          .map((e) => ({ entry: e, sim: memorySimilarity(e.text, text) }))
-          .sort((a, b) => b.sim - a.sim)[0];
-        if (nearby && nearby.sim >= SAME_TEXT) continue;
-        if (nearby && nearby.sim >= NEAR_TEXT) {
-          refused.push(
-            t('{where}里已有相近的一条「{text}」：用 update 改它（id {id}），不要新增', {
-              where,
-              text: clip(nearby.entry.text, 20),
-              id: nearby.entry.id,
-            }),
-          );
-          continue;
-        }
-        const snapshot = entries.map((e) => ({ ...e, ...(e.source ? { source: { ...e.source } } : {}) }));
-        const entry: MemoryEntry = {
-          id: `m${nanoid(6)}`,
-          type: type ?? MEMORY_TYPES[scope][0],
-          text,
-          ...(why ? { why } : {}),
-          ...(entityId ? { entityId } : {}),
-          at: now,
-          validAt: now,
-          source,
-          confidence: confidenceOf(op.confidence, source.kind),
-          by: 'assistant',
-        };
-        entries.push(entry);
-        const archived = makeRoom(entries, scope, new Set([entry.id]), now);
-        if (activeSize(entries) > MEMORY_LIMIT[scope]) {
-          entries.splice(0, entries.length, ...snapshot);
-          refused.push(
-            t('{where}满了（上限 {n} 字）：先合并或删掉不再需要的，再记「{text}」', {
-              where,
-              n: MEMORY_LIMIT[scope],
-              text: text.slice(0, 20),
-            }),
-          );
-          continue;
-        }
-        done.push(t('记住了{where}「{text}」', { where, text }));
-        if (archived.length) done.push(t('{where}已满，归档了 {n} 条旧记忆', { where, n: archived.length }));
-        changed = true;
-      }
-      if (changed) await this.write(scope, owner, { auto: memory.auto, entries, entities: memory.entities });
+        if (changed) await this.write(scope, owner, { auto: memory.auto, entries, entities: memory.entities });
+      });
     }
     return { done, refused };
   }
@@ -707,101 +724,103 @@ export class MemoryStore {
         continue;
       }
       const owner = scope === 'series' ? seriesId! : projectId;
-      const memory = await this.read(scope, owner);
-      const where = scope === 'board' ? t('画布记忆') : t('系列记忆');
-      const entities: MemoryEntity[] = memory.entities.map((e) => ({ ...e, refs: e.refs.map((r) => ({ ...r })) }));
-      let changed = false;
-      for (const op of mine) {
-        const now = Date.now();
-        if (!memory.auto && !op.requestedByUser) {
-          refused.push(t('{where}：用户关掉了自动记忆；只有用户明确要求时才能写入', { where }));
-          continue;
-        }
-        if (op.action === 'delete') {
-          const at = entities.findIndex((e) => e.id === op.id);
-          if (at < 0) {
+      await this.serialized(this.file(scope, owner), async () => {
+        const memory = await this.read(scope, owner);
+        const where = scope === 'board' ? t('画布记忆') : t('系列记忆');
+        const entities: MemoryEntity[] = memory.entities.map((e) => ({ ...e, refs: e.refs.map((r) => ({ ...r })) }));
+        let changed = false;
+        for (const op of mine) {
+          const now = Date.now();
+          if (!memory.auto && !op.requestedByUser) {
+            refused.push(t('{where}：用户关掉了自动记忆；只有用户明确要求时才能写入', { where }));
+            continue;
+          }
+          if (op.action === 'delete') {
+            const at = entities.findIndex((e) => e.id === op.id);
+            if (at < 0) {
+              refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
+              continue;
+            }
+            if (!isActiveEntity(entities[at])) {
+              refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
+              continue;
+            }
+            entities[at] = { ...entities[at], archived: true };
+            done.push(t('删掉了{where}的设定「{name}」', { where, name: entities[at].name }));
+            changed = true;
+            continue;
+          }
+          const old = op.action === 'update' ? entities.find((e) => e.id === op.id) : undefined;
+          if (op.action === 'update' && !old) {
             refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
             continue;
           }
-          if (!isActiveEntity(entities[at])) {
+          if (old && !isActiveEntity(old)) {
             refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
             continue;
           }
-          entities[at] = { ...entities[at], archived: true };
-          done.push(t('删掉了{where}的设定「{name}」', { where, name: entities[at].name }));
-          changed = true;
-          continue;
-        }
-        const old = op.action === 'update' ? entities.find((e) => e.id === op.id) : undefined;
-        if (op.action === 'update' && !old) {
-          refused.push(t('{where}里没有 {id}', { where, id: op.id ?? '' }));
-          continue;
-        }
-        if (old && !isActiveEntity(old)) {
-          refused.push(t('{where}里的 {id} 已经失效', { where, id: op.id ?? '' }));
-          continue;
-        }
-        if (op.kind && !ENTITY_KINDS.includes(op.kind)) {
-          refused.push(t('不支持的设定类型 {kind}；可用：{list}', { kind: op.kind, list: ENTITY_KINDS.join('、') }));
-          continue;
-        }
-        const kind = op.kind ?? old?.kind ?? 'character';
-        const name = (op.name ?? old?.name ?? '').trim();
-        if (!name) {
-          refused.push(t('设定条目的名字不能是空的'));
-          continue;
-        }
-        if (name.length > ENTITY_NAME_CHARS) {
-          refused.push(t('「{name}…」太长了：设定条目的名字不超过 {n} 字', { name: name.slice(0, 12), n: ENTITY_NAME_CHARS }));
-          continue;
-        }
-        const summary = (op.summary ?? old?.summary ?? '').trim();
-        if (summary.length > ENTITY_SUMMARY_CHARS) {
-          refused.push(t('设定条目的简介不超过 {n} 字，写短一些', { n: ENTITY_SUMMARY_CHARS }));
-          continue;
-        }
-        const refs = op.refs ? refsOf(op.refs) : (old?.refs ?? []);
-        if (op.action === 'add') {
-          const clash = entities.find((e) => isActiveEntity(e) && e.kind === kind && same(e.name, name));
-          if (clash) {
-            if (same(clash.summary, summary)) continue;
-            refused.push(
-              t('{where}里已经有{kind}「{name}」：用 update 改它（id {id}）', { where, kind: ENTITY_LABEL[kind], name, id: clash.id }),
-            );
+          if (op.kind && !ENTITY_KINDS.includes(op.kind)) {
+            refused.push(t('不支持的设定类型 {kind}；可用：{list}', { kind: op.kind, list: ENTITY_KINDS.join('、') }));
             continue;
           }
-          const snapshot = entities.map((e) => ({ ...e }));
-          const entity: MemoryEntity = {
-            id: `e${nanoid(6)}`,
-            kind,
-            name,
-            summary,
-            refs,
-            at: now,
-            by: 'assistant',
-            source: { kind: 'chat' },
-          };
-          entities.push(entity);
-          const archived = makeEntityRoom(entities, new Set([entity.id]));
-          if (entities.filter(isActiveEntity).length > MAX_ENTITIES) {
-            entities.splice(0, entities.length, ...snapshot);
-            refused.push(t('{where}的设定条目已经满了（{n} 个），而且都置顶了：先删掉一些', { where, n: MAX_ENTITIES }));
+          const kind = op.kind ?? old?.kind ?? 'character';
+          const name = (op.name ?? old?.name ?? '').trim();
+          if (!name) {
+            refused.push(t('设定条目的名字不能是空的'));
             continue;
           }
-          done.push(t('记住了{where}的{kind}「{name}」', { where, kind: ENTITY_LABEL[kind], name }));
-          if (archived) done.push(t('设定条目已满，归档了 {n} 个旧的', { n: archived }));
+          if (name.length > ENTITY_NAME_CHARS) {
+            refused.push(t('「{name}…」太长了：设定条目的名字不超过 {n} 字', { name: name.slice(0, 12), n: ENTITY_NAME_CHARS }));
+            continue;
+          }
+          const summary = (op.summary ?? old?.summary ?? '').trim();
+          if (summary.length > ENTITY_SUMMARY_CHARS) {
+            refused.push(t('设定条目的简介不超过 {n} 字，写短一些', { n: ENTITY_SUMMARY_CHARS }));
+            continue;
+          }
+          const refs = op.refs ? refsOf(op.refs) : (old?.refs ?? []);
+          if (op.action === 'add') {
+            const clash = entities.find((e) => isActiveEntity(e) && e.kind === kind && same(e.name, name));
+            if (clash) {
+              if (same(clash.summary, summary)) continue;
+              refused.push(
+                t('{where}里已经有{kind}「{name}」：用 update 改它（id {id}）', { where, kind: ENTITY_LABEL[kind], name, id: clash.id }),
+              );
+              continue;
+            }
+            const snapshot = entities.map((e) => ({ ...e }));
+            const entity: MemoryEntity = {
+              id: `e${nanoid(6)}`,
+              kind,
+              name,
+              summary,
+              refs,
+              at: now,
+              by: 'assistant',
+              source: { kind: 'chat' },
+            };
+            entities.push(entity);
+            const archived = makeEntityRoom(entities, new Set([entity.id]));
+            if (entities.filter(isActiveEntity).length > MAX_ENTITIES) {
+              entities.splice(0, entities.length, ...snapshot);
+              refused.push(t('{where}的设定条目已经满了（{n} 个），而且都置顶了：先删掉一些', { where, n: MAX_ENTITIES }));
+              continue;
+            }
+            done.push(t('记住了{where}的{kind}「{name}」', { where, kind: ENTITY_LABEL[kind], name }));
+            if (archived) done.push(t('设定条目已满，归档了 {n} 个旧的', { n: archived }));
+            changed = true;
+            continue;
+          }
+          if (!old) continue;
+          if (old.name === name && old.summary === summary && old.kind === kind && JSON.stringify(old.refs) === JSON.stringify(refs)) {
+            continue;
+          }
+          entities[entities.indexOf(old)] = { ...old, kind, name, summary, refs, at: now, by: 'assistant' };
+          done.push(t('更新了{where}的{kind}「{name}」', { where, kind: ENTITY_LABEL[kind], name }));
           changed = true;
-          continue;
         }
-        if (!old) continue;
-        if (old.name === name && old.summary === summary && old.kind === kind && JSON.stringify(old.refs) === JSON.stringify(refs)) {
-          continue;
-        }
-        entities[entities.indexOf(old)] = { ...old, kind, name, summary, refs, at: now, by: 'assistant' };
-        done.push(t('更新了{where}的{kind}「{name}」', { where, kind: ENTITY_LABEL[kind], name }));
-        changed = true;
-      }
-      if (changed) await this.write(scope, owner, { auto: memory.auto, entries: memory.entries, entities });
+        if (changed) await this.write(scope, owner, { auto: memory.auto, entries: memory.entries, entities });
+      });
     }
     return { done, refused };
   }
@@ -818,6 +837,19 @@ export class MemoryStore {
     const ask = query.text?.trim() ?? '';
     const words = (query.text ?? '').split(/\s+/).map(normalize).filter(Boolean);
     const asked = [...new Set(tokens(ask))];
+    let queryVectorLoaded = false;
+    let queryVector: number[] | undefined;
+    const getQueryVector = async (): Promise<number[] | undefined> => {
+      if (queryVectorLoaded || !words.length || !this.embedder) return queryVector;
+      queryVectorLoaded = true;
+      try {
+        const [vector] = await this.embedder.embed([ask.slice(0, 500)]);
+        queryVector = vector?.length ? vector : undefined;
+      } catch (err) {
+        console.error('agent: memory embeddings unavailable; searching by keywords only', err);
+      }
+      return queryVector;
+    };
     const hits: (MemoryHit & { score: number })[] = [];
     for (const scope of scopes) {
       if (scope === 'series' && !seriesId) continue;
@@ -830,18 +862,12 @@ export class MemoryStore {
       const entries = memory.entries.filter(
         (e) => (isActiveMemory(e) || query.includeHistory) && (!query.entityId || e.entityId === query.entityId),
       );
-      const semantic =
-        words.length && this.embedder
-          ? await this.semantic(
-              scope,
-              owner,
-              new Map([
-                ...entities.map((e) => [`e${e.id}`, `${e.name} ${e.summary}`] as const),
-                ...entries.map((e) => [`m${e.id}`, `${e.text} ${e.why ?? ''} ${names.get(e.entityId ?? '') ?? ''}`] as const),
-              ]),
-              ask,
-            )
-          : undefined;
+      const texts = new Map<string, string>([
+        ...entities.map((e) => [`e${e.id}`, `${e.name} ${e.summary}`] as const),
+        ...entries.map((e) => [`m${e.id}`, `${e.text} ${e.why ?? ''} ${names.get(e.entityId ?? '') ?? ''}`] as const),
+      ]);
+      const vector = texts.size && words.length && this.embedder ? await getQueryVector() : undefined;
+      const semantic = vector ? await this.semantic(scope, owner, texts, vector) : undefined;
       /** What retrieval reads for a hit; built once so every term's document frequency is known. */
       const corpus = new Map<string, { text: string; length: number; counts: Map<string, number> }>();
       const addDoc = (key: string, text: string) => {
@@ -923,13 +949,11 @@ export class MemoryStore {
     scope: MemoryScope,
     owner: string,
     texts: Map<string, string>,
-    query: string,
+    queryVector: number[],
   ): Promise<Map<string, number> | undefined> {
     const embedder = this.embedder;
-    if (!embedder || !texts.size || !query) return undefined;
+    if (!embedder || !texts.size || !queryVector.length) return undefined;
     try {
-      const [queryVector] = await embedder.embed([query.slice(0, 500)]);
-      if (!queryVector?.length) return undefined;
       const file = this.indexFile(scope, owner);
       const index = await this.readIndex(file, embedder.model);
       const missing: { key: string; text: string; hash: string }[] = [];
@@ -1000,37 +1024,40 @@ export class MemoryStore {
     const scopes: MemoryScope[] = seriesId ? ['series', 'board', 'user'] : ['board', 'user'];
     for (const scope of scopes) {
       const owner = scope === 'series' ? seriesId! : projectId;
-      const memory = await this.read(scope, owner);
-      const entity = memory.entities.find((e) => e.id === id);
-      if (entity) {
-        // Reading it is a use: retrieval later gives it a small bonus.
-        const used = { ...entity, useCount: (entity.useCount ?? 0) + 1, lastUsedAt: Date.now() };
-        await this.write(scope, owner, { ...memory, entities: memory.entities.map((e) => (e.id === entity.id ? used : e)) });
-        const facts = memory.entries.filter((e) => e.entityId === entity.id && isActiveMemory(e));
-        return { scope, entity: used, chain: [], facts };
-      }
-      const entry = memory.entries.find((e) => e.id === id);
-      if (!entry) continue;
-      const used = { ...entry, useCount: (entry.useCount ?? 0) + 1, lastUsedAt: Date.now() };
-      const entries = memory.entries.map((e) => (e.id === entry.id ? used : e));
-      await this.write(scope, owner, { ...memory, entries });
-      const byId = new Map(entries.map((e) => [e.id, e]));
-      let first: MemoryEntry = used;
-      const back = new Set<string>([used.id]);
-      for (;;) {
-        const prev = entries.find((e) => e.supersededBy === first.id && !back.has(e.id));
-        if (!prev) break;
-        back.add(prev.id);
-        first = prev;
-      }
-      const chain: MemoryEntry[] = [];
-      let cur: MemoryEntry | undefined = first;
-      while (cur && !chain.some((e) => e.id === cur!.id)) {
-        chain.push(cur);
-        cur = cur.supersededBy ? byId.get(cur.supersededBy) : undefined;
-      }
-      const parent = used.entityId ? memory.entities.find((e) => e.id === used.entityId) : undefined;
-      return { scope, entry: used, ...(parent ? { entity: parent } : {}), chain, facts: [] };
+      const result = await this.serialized(this.file(scope, owner), async (): Promise<MemoryDetail | undefined> => {
+        const memory = await this.read(scope, owner);
+        const entity = memory.entities.find((e) => e.id === id);
+        if (entity) {
+          // Reading it is a use: retrieval later gives it a small bonus.
+          const used = { ...entity, useCount: (entity.useCount ?? 0) + 1, lastUsedAt: Date.now() };
+          await this.write(scope, owner, { ...memory, entities: memory.entities.map((e) => (e.id === entity.id ? used : e)) });
+          const facts = memory.entries.filter((e) => e.entityId === entity.id && isActiveMemory(e));
+          return { scope, entity: used, chain: [], facts };
+        }
+        const entry = memory.entries.find((e) => e.id === id);
+        if (!entry) return undefined;
+        const used = { ...entry, useCount: (entry.useCount ?? 0) + 1, lastUsedAt: Date.now() };
+        const entries = memory.entries.map((e) => (e.id === entry.id ? used : e));
+        await this.write(scope, owner, { ...memory, entries });
+        const byId = new Map(entries.map((e) => [e.id, e]));
+        let first: MemoryEntry = used;
+        const back = new Set<string>([used.id]);
+        for (;;) {
+          const prev = entries.find((e) => e.supersededBy === first.id && !back.has(e.id));
+          if (!prev) break;
+          back.add(prev.id);
+          first = prev;
+        }
+        const chain: MemoryEntry[] = [];
+        let cur: MemoryEntry | undefined = first;
+        while (cur && !chain.some((e) => e.id === cur!.id)) {
+          chain.push(cur);
+          cur = cur.supersededBy ? byId.get(cur.supersededBy) : undefined;
+        }
+        const parent = used.entityId ? memory.entities.find((e) => e.id === used.entityId) : undefined;
+        return { scope, entry: used, ...(parent ? { entity: parent } : {}), chain, facts: [] };
+      });
+      if (result) return result;
     }
     return undefined;
   }

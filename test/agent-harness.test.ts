@@ -282,6 +282,19 @@ test('routing uses real completion rates, gives no quality credit to self-assess
   assert.equal(rankWorkflows([workflows[1]], tasks, experiences)[0].id, 'fast', 'ranking never reintroduces an excluded candidate');
   assert.equal(rankWorkflows(workflows, [], [])[0].quality, null);
   assert.throws(() => rankWorkflows(workflows, tasks, experiences, { quality: -1, reliability: 0, speed: 0, cost: 0 }));
+
+  const tested: WorkflowLike = { id: 'tested', name: 'tested', kind: 'image', inputs: [], outputs: [], createdAt: 0, updatedAt: 0 };
+  const untested: WorkflowLike = { id: 'untested', name: 'untested', kind: 'image', inputs: [], outputs: [], createdAt: 0, updatedAt: 0 };
+  const oneSuccess: Task[] = [{ id: 't1', request: { op: 'custom', workflow: 'tested' }, status: 'done', progress: 1, results: [], seed: 1, createdAt: 0, startedAt: 10, finishedAt: 2010, expected: { kind: 'image', width: 64, height: 64 } }];
+  const rankedSingle = rankWorkflows([untested, tested], oneSuccess, []);
+  assert.equal(rankedSingle[0].id, 'tested');
+  assert.ok(rankedSingle[0].score > rankedSingle[1].score);
+  const twoEqual = rankWorkflows([{ ...tested, id: 'a' }, { ...tested, id: 'b' }], [
+    ...oneSuccess.map((t) => ({ ...t, request: { op: 'custom' as const, workflow: 'a' } })),
+    ...oneSuccess.map((t) => ({ ...t, id: 't2', request: { op: 'custom' as const, workflow: 'b' } })),
+  ], []);
+  assert.equal(twoEqual[0].score, twoEqual[1].score);
+  assert.equal(twoEqual[0].score, rankedSingle[0].score);
 });
 
 test('context includes the active task and direct dependencies while respecting a fixed budget', () => {

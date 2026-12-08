@@ -14,7 +14,7 @@ export function toolMetadata(tool: CanvasTool): ToolMetadata {
   const generation = Boolean(tool.prompts);
   return { name: tool.name, category: generation ? 'generation' : /memory|entit/.test(tool.name) ? 'memory' : /task_graph|skill|critic|experience|validat/.test(tool.name) ? 'harness' : 'canvas',
     capabilities: [tool.name, ...(tool.vision ? ['vision'] : [])], sideEffect: tool.destructive ? 'destructive' : generation ? 'generation' : tool.readOnly ? 'read' : 'write',
-    timeoutMs: /wait_for|video|concat|audio/.test(tool.name) ? 600000 : tool.vision ? 120000 : 180000,
+    timeoutMs: tool.name === 'wait_for_items' ? 1230000 : /video|concat|audio/.test(tool.name) ? 600000 : tool.vision ? 120000 : 180000,
     idempotent: Boolean(tool.readOnly), requiresApproval: Boolean(tool.approve) };
 }
 /** Cancellation is cooperative: do not release a write reservation while the tool is still running. */

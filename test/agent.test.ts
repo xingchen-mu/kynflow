@@ -14,7 +14,8 @@ const { config } = await import('../server/config.ts');
 const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } = await import('@earendil-works/pi-ai');
 const { AssetStore, publicAsset } = await import('../server/assets/store.ts');
 const { ProjectStore } = await import('../server/projects/store.ts');
-const { AgentHub, clearOldToolUse, compactError, compactThreshold } = await import('../server/agent/runtime.ts');
+const { AgentHub, clearOldToolUse, compactError, compactThreshold, drainQueued, lastUsageSize } = await import('../server/agent/runtime.ts');
+const { Agent } = await import('@earendil-works/pi-agent-core');
 type Task = import('../shared/types.ts').Task;
 type TaskRequest = import('../shared/types.ts').TaskRequest;
 type AgentEventData = import('../shared/types.ts').AgentEventData;
@@ -1383,4 +1384,338 @@ test('rewinding restores the skill task scope together with its saved activation
   const saved = await savedConversation(board.id, (text) => JSON.parse(text).activeSkillsScope === 'a');
   assert.deepEqual(saved.activeSkills, ['storyboard']);
   assert.equal(saved.taskGraph.tasks.find((task: { id: string }) => task.id === 'b').attempts, 0);
+});
+
+test('refreshRuntime updates thinkingLevel on already-open live sessions', async () => {
+  const board = await projects.create('live-thinking');
+  const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-reason', reasoning: true, input: ['text'], contextWindow: 200_000 }] });
+  const observed: (string | undefined)[] = [];
+  faux.setResponses([
+    (_ctx, opts) => { observed.push((opts as { reasoning?: string } | undefined)?.reasoning); return say('第一轮'); },
+    (_ctx, opts) => { observed.push((opts as { reasoning?: string } | undefined)?.reasoning); return say('第二轮'); },
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let thinking = 'low';
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const settings = { agentConfig: () => ({ model: 'faux/faux-reason', vision: false, thinking, approvalMode: 'risky' as const }) } as ConstructorParameters<typeof AgentHub>[3];
+  const hub = new AgentHub(deps, () => {}, { models, model: 'faux/faux-reason' }, settings);
+  await hub.init();
+  await hub.send(board.id, { text: '开始' });
+  await settled(hub, board.id);
+  thinking = 'high';
+  hub.refreshRuntime();
+  await hub.send(board.id, { text: '继续深入' });
+  await settled(hub, board.id);
+  const live = (hub as unknown as { live: Map<string, { agent: { state: { thinkingLevel: string } } }> }).live.get(board.id)!;
+  assert.equal(live.agent.state.thinkingLevel, 'high');
+  assert.deepEqual(observed, ['low', 'high']);
+});
+
+test('unavailable persisted activeSkills are gracefully dropped when reopening on a non-vision model', async () => {
+  const board = await projects.create('skill-drop-no-vision');
+  const { hub } = await hubWith(fakeTasks(), [
+    fauxAssistantMessage(fauxToolCall('read_skill', { id: 'product-photography' })),
+    say('已读取产品摄影'),
+  ]);
+  await hub.send(board.id, { text: '准备产品摄影' });
+  await settled(hub, board.id);
+  const fauxTextOnly = fauxProvider({ provider: 'faux', models: [{ id: 'faux-text', input: ['text'], contextWindow: 200_000 }] });
+  fauxTextOnly.setResponses([say('无视觉模型也能继续')]);
+  const models = createModels();
+  models.setProvider(fauxTextOnly.provider);
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const reopened = new AgentHub(deps, () => {}, { models, model: 'faux/faux-text' });
+  await reopened.init();
+  await reopened.send(board.id, { text: '继续聊聊' });
+  const view = await settled(reopened, board.id);
+  const last = view.entries.at(-1);
+  assert.equal(last?.kind === 'assistant' && last.text, '无视觉模型也能继续');
+});
+
+test('mid-loop harness_context attaches to trailing toolResult without mutating the earlier user message prefix', async () => {
+  const board = await projects.create('harness-tail-cache');
+  const observedUserPrefixes: unknown[] = [];
+  const observedToolResultHasHarness: boolean[] = [];
+  const { hub } = await hubWith(fakeTasks(), [
+    (ctx) => {
+      observedUserPrefixes.push(ctx.messages.find((m) => m.role === 'user')?.content);
+      return fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'plan', revision: 0, plan: { objective: '写脚本', tasks: [{ id: 's1', objective: '写脚本', dependencies: [], acceptanceCriteria: [{ id: 'ok', description: '完整' }] }] } }));
+    },
+    (ctx) => {
+      observedUserPrefixes.push(ctx.messages.find((m) => m.role === 'user')?.content);
+      const last = ctx.messages.at(-1);
+      observedToolResultHasHarness.push(last?.role === 'toolResult' && JSON.stringify(last.content).includes('<harness_context>'));
+      return say('完成计划');
+    },
+  ]);
+  await hub.send(board.id, { text: '请制定脚本计划' });
+  const view = await settled(hub, board.id);
+  assert.equal(observedToolResultHasHarness[0], true);
+  assert.deepEqual(observedUserPrefixes[0], observedUserPrefixes[1], 'user message prefix must stay identical across mid-loop tool turns');
+  assert.ok(view.entries.every((e) => !('text' in e) || !e.text.includes('<harness_context>')));
+});
+
+test('manageContext ignores trailing error assistant usage=0 and clears after growth + failure', async () => {
+  const board = await projects.create('error-usage-clear');
+  const notes = [
+    fauxToolCall('write_note', { title: '长剧本', content: '镜'.repeat(13_000) }, { id: 'note0' }),
+    ...Array.from({ length: 6 }, (_, i) => fauxToolCall('write_note', { title: `短条 ${i + 1}`, content: 'ok' }, { id: `note${i + 1}` })),
+  ];
+  const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', input: ['text'], contextWindow: 200_000 }] });
+  let clearedInNextCall = false;
+  faux.setResponses([
+    fauxAssistantMessage(notes),
+    say('写完了'),
+    () => { throw new Error('upstream transient failure'); },
+    (ctx) => {
+      clearedInNextCall = JSON.stringify(ctx.messages).includes('[已清掉');
+      return say('已恢复继续');
+    },
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const hub = new AgentHub(deps, () => {}, { models, model: 'faux/faux-1', clearAt: 20_000, compactAt: 200_000 });
+  await hub.init();
+  await hub.send(board.id, { text: '先写剧本' });
+  await settled(hub, board.id);
+  const live = (hub as unknown as { live: Map<string, { agent: { state: { messages: AgentMessage[] } } }> }).live.get(board.id)!;
+  const realUsage = lastUsageSize(live.agent.state.messages);
+  assert.ok(realUsage && realUsage > 5_000 && realUsage < 20_000, `unexpected Turn 1 usage ${realUsage}`);
+  await hub.send(board.id, { text: '补充很长的新要求：' + '镜'.repeat(10_000) });
+  await settled(hub, board.id);
+  assert.equal(lastUsageSize(live.agent.state.messages), realUsage, 'trailing error usage=0 must be ignored');
+  await hub.send(board.id, { text: '再试一次' });
+  const final = await settled(hub, board.id);
+  assert.equal(clearedInNextCall, true);
+  assert.ok(final.entries.some((e) => e.kind === 'assistant' && e.text === '已恢复继续'));
+});
+
+test('drainQueued drains all steering and follow-up messages without dropping or duplicating', () => {
+  const agent = new Agent({
+    steeringMode: 'all',
+    followUpMode: 'all',
+    streamFn: (() => { throw new Error('unused'); }) as unknown as ConstructorParameters<typeof Agent>[0]['streamFn'],
+  });
+  const msg = (text: string) => ({ role: 'user' as const, content: text, timestamp: Date.now() });
+  agent.steer(msg('s1'));
+  agent.steer(msg('s2'));
+  agent.followUp(msg('f1'));
+  assert.deepEqual(drainQueued(agent).map((m) => m.role === 'user' && m.content), ['s1', 's2', 'f1']);
+  assert.equal(agent.hasQueuedMessages(), false);
+  agent.followUp(msg('only-follow'));
+  assert.deepEqual(drainQueued(agent).map((m) => m.role === 'user' && m.content), ['only-follow']);
+  assert.deepEqual(drainQueued(agent), []);
+});
+
+test('stateful readOnly tools execute sequentially in one turn without losing memory counts or leaving multiple pending cards', async () => {
+  const board = await projects.create('sequential-stateful-readonly');
+  const { hub } = await hubWith(fakeTasks(), []);
+  const saved = await hub.saveMemory(board.id, 'board', {
+    auto: true,
+    entries: [
+      { type: 'setting', text: '主角戴黑色眼镜', at: 1, by: 'user' },
+      { type: 'setting', text: '场景是阴雨便利店', at: 2, by: 'user' },
+    ],
+    entities: [],
+  });
+  const [m1, m2] = saved.entries;
+  const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', input: ['text'], contextWindow: 200_000 }] });
+  faux.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall('read_memory', { id: m1.id }),
+      fauxToolCall('read_memory', { id: m2.id }),
+      fauxToolCall('ask_user', { question: '问题一', options: [{ label: 'A' }, { label: 'B' }] }),
+      fauxToolCall('ask_user', { question: '问题二', options: [{ label: 'C' }, { label: 'D' }] }),
+    ]),
+    say('请选择'),
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const hub2 = new AgentHub(deps, () => {}, { models, model: 'faux/faux-1' });
+  await hub2.init();
+  await hub2.send(board.id, { text: '先读记忆再提问' });
+  const view = await settled(hub2, board.id);
+  const memories = (await hub2.memories(board.id)).board.entries;
+  assert.equal(memories.find((e) => e.id === m1.id)?.useCount, 1);
+  assert.equal(memories.find((e) => e.id === m2.id)?.useCount, 1);
+  const questions = view.entries.filter((e) => e.kind === 'tool' && e.tool === 'ask_user');
+  assert.equal(questions.length, 2);
+  assert.equal(questions.filter((q) => q.kind === 'tool' && q.question?.state === 'pending').length, 1);
+  assert.equal(questions[0].kind === 'tool' && questions[0].question?.state, 'skipped');
+  assert.equal(questions[1].kind === 'tool' && questions[1].question?.state, 'pending');
+});
+
+test('manageContext falls back to clearOld when size >= compactAt in a short conversation', async () => {
+  const board = await projects.create('short-conv-fallback-clear');
+  const notes = [
+    fauxToolCall('write_note', { title: '大文本', content: '镜'.repeat(13_000) }, { id: 'big0' }),
+    ...Array.from({ length: 6 }, (_, i) => fauxToolCall('write_note', { title: `短 ${i + 1}`, content: 'ok' }, { id: `short${i + 1}` })),
+  ];
+  const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', input: ['text'], contextWindow: 200_000 }] });
+  let sawCleared = false;
+  faux.setResponses([
+    fauxAssistantMessage(notes),
+    say('已写完'),
+    () => { throw new Error('context overflow'); },
+    (ctx) => {
+      sawCleared = JSON.stringify(ctx.messages).includes('[已清掉');
+      return say('降载后继续');
+    },
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const hub = new AgentHub(deps, () => {}, { models, model: 'faux/faux-1', clearAt: 100_000, compactAt: 5_000 });
+  await hub.init();
+  await hub.send(board.id, { text: '写一组笔记' });
+  await settled(hub, board.id);
+  await hub.send(board.id, { text: '继续生成' });
+  await settled(hub, board.id);
+  await hub.send(board.id, { text: '再试' });
+  await settled(hub, board.id);
+  assert.equal(sawCleared, true, 'when compact returns short above compactAt, manageContext must fall back to clearOld');
+});
+
+test('prepareNextTurnWithContext protects all current-turn toolResults while clearing older turns', async () => {
+  const board = await projects.create('protect-current-turn-tool-results');
+  const bigTurn2Calls = Array.from({ length: 7 }, (_, i) =>
+    fauxToolCall('write_note', { title: `当轮 ${i + 1}`, content: `当轮标记${i}_${'乙'.repeat(3_500)}` }, { id: `turn2_${i}` }),
+  );
+  const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', input: ['text'], contextWindow: 200_000 }] });
+  let oldWasCleared = false;
+  let allCurrentPreserved = false;
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('write_note', { title: '旧长文本', content: `旧标记_${'甲'.repeat(13_000)}` }, { id: 'oldbig' })]),
+    say('旧笔记已记下'),
+    fauxAssistantMessage(bigTurn2Calls),
+    (ctx) => {
+      const text = JSON.stringify(ctx.messages);
+      oldWasCleared = !text.includes('旧标记_') && text.includes('[已清掉');
+      allCurrentPreserved = bigTurn2Calls.every((_, i) => text.includes(`当轮标记${i}_`));
+      return say('本轮七条结果都完整看到');
+    },
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const hub = new AgentHub(deps, () => {}, { models, model: 'faux/faux-1', clearAt: 4_000, compactAt: 200_000 });
+  await hub.init();
+  await hub.send(board.id, { text: '先记一条旧文本' });
+  await settled(hub, board.id);
+  await hub.send(board.id, { text: '一次性写七条当前结果' });
+  await settled(hub, board.id);
+  assert.equal(oldWasCleared, true, 'older consumed tool result must be cleared');
+  assert.equal(allCurrentPreserved, true, 'all 7 unread toolResults from the current turn must remain intact');
+});
+
+test('refreshRuntime hot-updates thinkingLevel for the next model turn inside an active run', async () => {
+  const board = await projects.create('mid-run-thinking-hot-update');
+  const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-reason', reasoning: true, input: ['text'], contextWindow: 200_000 }] });
+  let thinking = 'low';
+  const observed: (string | undefined)[] = [];
+  let hubRef: InstanceType<typeof AgentHub>;
+  faux.setResponses([
+    (_ctx, opts) => {
+      observed.push((opts as { reasoning?: string } | undefined)?.reasoning);
+      thinking = 'high';
+      hubRef.refreshRuntime();
+      return fauxAssistantMessage(fauxToolCall('read_board', {}));
+    },
+    (_ctx, opts) => {
+      observed.push((opts as { reasoning?: string } | undefined)?.reasoning);
+      return say('同轮已切高思考');
+    },
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const deps = { projects, tasks: fakeTasks(), assets, workflows: () => [], capabilities: async () => ({ comfyOnline: true, comfyUrl: '', features: {}, models: {} }), changed: () => {}, commercialOnly: () => false } as unknown as ConstructorParameters<typeof AgentHub>[0];
+  const settings = { agentConfig: () => ({ model: 'faux/faux-reason', vision: false, thinking, approvalMode: 'risky' as const }) } as ConstructorParameters<typeof AgentHub>[3];
+  hubRef = new AgentHub(deps, () => {}, { models, model: 'faux/faux-reason' }, settings);
+  await hubRef.init();
+  await hubRef.send(board.id, { text: '中途调高思考等级' });
+  await settled(hubRef, board.id);
+  assert.deepEqual(observed, ['low', 'high']);
+});
+
+test('harnessContext syncs taskGraph before matching skills and noteMemoryChange invalidates harnessMemoryCache', async () => {
+  const board = await projects.create('harness-sync-and-memory-cache');
+  const seriesA = { id: 'seriesA', name: 'A', createdAt: 1, updatedAt: 1 };
+  const seriesB = { id: 'seriesB', name: 'B', createdAt: 2, updatedAt: 2 };
+  const seriesMap = new Map([
+    [seriesA.id, seriesA],
+    [seriesB.id, seriesB],
+  ]);
+  await projects.patchItems(board.id, { upsert: [{ id: 'doc1', kind: 'text', text: '已完成脚本', x: 0, y: 0, w: 100, h: 100, createdAt: 1 }] });
+  await projects.setSeries(board.id, seriesA.id);
+
+  const lastMessages: string[] = [];
+  let hubRef: InstanceType<typeof AgentHub>;
+  const { hub } = await hubWith(fakeTasks(), [
+    fauxAssistantMessage(
+      fauxToolCall('update_task_graph', {
+        action: 'plan',
+        revision: 0,
+        plan: {
+          objective: '剧本与修复',
+          tasks: [
+            { id: 'script', objective: '普通剧本任务', dependencies: [], acceptanceCriteria: [{ id: 'ok', description: '存在' }] },
+            { id: 'fix', objective: '老照片修复', dependencies: ['script'], acceptanceCriteria: [{ id: 'ok', description: '清晰' }] },
+          ],
+        },
+      }),
+    ),
+    fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'start', revision: 1, id: 'script' })),
+    fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'outputs', revision: 2, id: 'script', outputs: ['doc1'] })),
+    fauxAssistantMessage(fauxToolCall('update_task_graph', { action: 'complete', revision: 3, id: 'script', evidence: [{ criterionId: 'ok', note: '已核对' }] })),
+    say('前置完成，待处理老照片'),
+    (ctx) => {
+      lastMessages.push(JSON.stringify(ctx.messages.at(-1)));
+      return say('完成');
+    },
+  ]);
+  hubRef = hub;
+  await hub.send(board.id, { text: '准备任务' });
+  await settled(hub, board.id);
+  // Delete doc1 externally before next turn so syncGraph invalidates `script` and blocks `fix`.
+  await projects.patchItems(board.id, { remove: ['doc1'] });
+  await hub.send(board.id, { text: '继续看看' });
+  await settled(hub, board.id);
+  const graphAfter = await hub.taskGraph(board.id);
+  assert.equal(graphAfter.tasks.find((t) => t.id === 'script')?.status, 'failed');
+  assert.equal(graphAfter.tasks.find((t) => t.id === 'fix')?.status, 'blocked');
+  assert.equal(lastMessages.at(-1)!.includes('image-restoration'), false, 'blocked task after syncGraph must not inject image-restoration skill');
+  void seriesMap;
+  void hubRef;
+
+  // Test mid-run noteMemoryChange invalidating harnessMemoryCache across series switch within one runId.
+  const board2 = await projects.create('memory-cache-series');
+  await projects.patchItems(board2.id, { upsert: [{ id: 'sel1', kind: 'text', text: '服装参考', x: 0, y: 0, w: 100, h: 100, createdAt: 1 }] });
+  await projects.setSeries(board2.id, seriesA.id);
+  const { MemoryStore } = await import('../server/agent/memory.ts');
+  const memStore = new MemoryStore(join(config.dataDir, 'agent'));
+  await memStore.apply(board2.id, [{ action: 'add', scope: 'series', type: 'setting', text: '服装设定：红风衣' }], seriesA.id);
+  await memStore.apply(board2.id, [{ action: 'add', scope: 'series', type: 'setting', text: '服装设定：绿斗篷' }], seriesB.id);
+  const seenTurnTails: string[] = [];
+  let hubMem!: InstanceType<typeof AgentHub>;
+  const { hub: hubSeries } = await hubWith(fakeTasks(), [
+    async (ctx) => {
+      seenTurnTails.push(JSON.stringify(ctx.messages.at(-1)));
+      await projects.setSeries(board2.id, seriesB.id);
+      hubMem.noteMemoryChange(board2.id);
+      return fauxAssistantMessage(fauxToolCall('read_board', {}));
+    },
+    (ctx) => {
+      seenTurnTails.push(JSON.stringify(ctx.messages.at(-1)));
+      return say('已切换系列记忆');
+    },
+  ]);
+  hubMem = hubSeries;
+  await hubSeries.send(board2.id, { text: '按服装设定继续', selection: ['sel1'] });
+  await settled(hubSeries, board2.id);
+  assert.match(seenTurnTails[0], /红风衣/);
+  assert.match(seenTurnTails[1], /绿斗篷/);
+  assert.doesNotMatch(seenTurnTails[1], /红风衣/);
 });

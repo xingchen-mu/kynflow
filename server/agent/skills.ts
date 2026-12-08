@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import fs, { readdir, realpath } from 'node:fs/promises';
+import fs, { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentSkillInfo } from '../../shared/types.ts';
@@ -60,11 +60,23 @@ async function readSkillFile(root: string, resource: string): Promise<string> {
   }
 }
 
+function skillTerms(query: string): string[] {
+  const lower = query.toLowerCase();
+  const terms = new Set<string>();
+  for (const match of lower.matchAll(/[a-z0-9_-]{2,}/g)) terms.add(match[0]);
+  for (const match of lower.matchAll(/[\p{Script=Han}]{2,}/gu)) {
+    const run = match[0];
+    for (let i = 0; i < run.length - 1; i++) terms.add(run.slice(i, i + 2));
+  }
+  return [...terms];
+}
+
 export class SkillEngine {
+  private cache?: { signature: string; skills: Skill[] };
   constructor(private userRoot: string, private builtinRoot = BUILTIN) {}
 
   private async discover(): Promise<Skill[]> {
-    const skills = new Map<string, Skill>();
+    const candidates: { source: 'builtin' | 'user'; name: string; directory: string; stamp: string }[] = [];
     for (const [root, source] of [[this.builtinRoot, 'builtin'], [this.userRoot, 'user']] as const) {
       const entries = await readdir(root, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
         if (err.code === 'ENOENT') return [];
@@ -72,16 +84,30 @@ export class SkillEngine {
       });
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name)).slice(0, 100)) {
         if (!entry.isDirectory() || !ID.test(entry.name)) continue;
-        // Built-ins cannot be silently replaced by a user directory with the same id.
-        if (skills.has(entry.name)) continue;
         const directory = join(root, entry.name);
-        try {
-          const parsed = parseSkill(await readSkillFile(directory, 'SKILL.md'));
-          skills.set(entry.name, { id: entry.name, source, directory, version: createHash('sha256').update(JSON.stringify(parsed)).digest('hex').slice(0, 16), ...parsed });
-        } catch (err) { console.warn(`agent: skipped invalid skill ${entry.name}:`, (err as Error).message); }
+        const skillPath = join(directory, 'SKILL.md');
+        const lst = await lstat(skillPath).catch(() => undefined);
+        const tgt = lst?.isSymbolicLink() ? await stat(skillPath).catch(() => undefined) : lst;
+        const stamp = lst
+          ? `${source}:${entry.name}:${lst.ino}:${lst.mtimeMs}:${lst.ctimeMs}:${tgt ? `${tgt.ino}:${tgt.size}:${tgt.mtimeMs}:${tgt.ctimeMs}` : 'dangling'}`
+          : `${source}:${entry.name}:missing`;
+        candidates.push({ source, name: entry.name, directory, stamp });
       }
     }
-    return [...skills.values()];
+    const signature = candidates.map((c) => c.stamp).join('|');
+    if (this.cache?.signature === signature) return this.cache.skills;
+    const skills = new Map<string, Skill>();
+    for (const { source, name, directory } of candidates) {
+      // Built-ins cannot be silently replaced by a user directory with the same id.
+      if (skills.has(name)) continue;
+      try {
+        const parsed = parseSkill(await readSkillFile(directory, 'SKILL.md'));
+        skills.set(name, { id: name, source, directory, version: createHash('sha256').update(JSON.stringify(parsed)).digest('hex').slice(0, 16), ...parsed });
+      } catch (err) { console.warn(`agent: skipped invalid skill ${name}:`, (err as Error).message); }
+    }
+    const result = [...skills.values()];
+    this.cache = { signature, skills: result };
+    return result;
   }
 
   async list(): Promise<AgentSkillInfo[]> {
@@ -99,11 +125,14 @@ export class SkillEngine {
 
   /** Deterministic lexical retrieval; a match recommends knowledge, never permissions. */
   async match(query: string, availableTools: string[], limit = 3): Promise<AgentSkillInfo[]> {
-    const terms = [...new Set(query.toLowerCase().match(/[a-z0-9_-]{2,}|[\p{Script=Han}]/gu) ?? [])];
+    const terms = skillTerms(query);
+    if (!terms.length) return [];
     const skills = await this.list();
     return skills.filter((skill) => skill.tools.every((tool) => availableTools.includes(tool))).map((skill) => {
-      const text = `${skill.id} ${skill.name} ${skill.description}`.toLowerCase();
-      return { skill, score: terms.reduce((score, term) => score + Number(text.includes(term)), 0) };
+      const title = `${skill.id} ${skill.name}`.toLowerCase();
+      const desc = skill.description.toLowerCase();
+      const score = terms.reduce((sum, term) => sum + (title.includes(term) ? 2 : desc.includes(term) ? 1 : 0), 0);
+      return { skill, score };
     }).filter((entry) => entry.score >= 2).sort((a, b) => b.score - a.score || a.skill.id.localeCompare(b.skill.id)).slice(0, Math.max(0, Math.min(3, limit))).map((entry) => entry.skill);
   }
 
@@ -119,8 +148,10 @@ export class SkillEngine {
     });
   }
 
-  async catalog(): Promise<string> {
-    const skills = await this.list();
+  async catalog(availableTools?: string[]): Promise<string> {
+    const all = await this.list();
+    const skills = availableTools ? all.filter((s) => s.tools.every((tool) => availableTools.includes(tool))) : all;
+    if (!skills.length) return '';
     return `可按需加载的专业技能（用 read_skill 读取，工具要求只作能力提示，不授予权限）：\n${skills.map((s) => `- ${s.id}: ${s.description}${s.tools.length ? `；需要 ${s.tools.join(', ')}` : ''}`).join('\n')}`;
   }
 }

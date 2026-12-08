@@ -448,3 +448,41 @@ test('a setting several boards of a series share is offered for promotion, unles
   assert.equal(memoryPromotions({ ...empty, entries: [entry('世界观：近未来上海')] }, boards).length, 0);
 });
 
+test('searching across series, board, and user embeds the query text once instead of per scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-memory-embed-once-'));
+  const calls: string[][] = [];
+  const embedder = {
+    model: 'fake',
+    async embed(texts: string[]) {
+      calls.push(texts);
+      return texts.map((text) => (text.includes('造型') || text.includes('短发') || text.includes('配色') || text.includes('风衣') ? [1, 0] : [0, 1]));
+    },
+  };
+  const m = new MemoryStore(dir, embedder);
+  const seriesId = 'series-embed';
+  await m.apply(board, [
+    { action: 'add', scope: 'series', type: 'setting', text: '主角风衣设定' },
+    { action: 'add', scope: 'board', type: 'setting', text: '本集短发细节' },
+    { action: 'add', scope: 'user', type: 'preference', text: '喜欢冷色调配色' },
+  ], seriesId);
+  await m.search(board, { text: '主角造型' }, seriesId);
+  assert.equal(calls.filter((batch) => batch.length === 1 && batch[0] === '主角造型').length, 1);
+  calls.length = 0;
+  const warmHits = await m.search(board, { text: '主角造型' }, seriesId);
+  assert.ok(warmHits.length >= 2);
+  assert.deepEqual(calls, [['主角造型']]);
+});
+
+test('concurrent MemoryStore.detail() calls on the same scope file preserve all useCount increments', async () => {
+  const m = store();
+  await m.apply(board, [
+    { action: 'add', scope: 'board', type: 'setting', text: '角色甲：红色风衣' },
+    { action: 'add', scope: 'board', type: 'setting', text: '角色乙：蓝色围巾' },
+  ]);
+  const [first, second] = (await m.read('board', board)).entries;
+  await Promise.all([m.detail(board, first.id), m.detail(board, second.id), m.detail(board, first.id), m.detail(board, second.id)]);
+  const after = await m.read('board', board);
+  assert.equal(after.entries.find((e) => e.id === first.id)?.useCount, 2);
+  assert.equal(after.entries.find((e) => e.id === second.id)?.useCount, 2);
+});
+
