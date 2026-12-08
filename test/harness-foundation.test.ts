@@ -128,7 +128,7 @@ test('skill matching ignores generic Chinese UI commands, matches domain bigrams
   const emptyUser = await mkdtemp(join(tmpdir(), 'kynflow-skill-match-'));
   t.after(() => rm(emptyUser, { recursive: true, force: true }));
   const skills = new SkillEngine(emptyUser);
-  const allTools = ['read_guide', 'write_note', 'batch_generate_images', 'batch_generate_videos', 'visual_critic', 'view_images', 'view_video_frames', 'list_workflows', 'run_workflow', 'search_experiences', 'crop_image', 'mark_layout', 'inspect_clips', 'assemble_video'];
+  const allTools = ['read_skill', 'write_note', 'batch_generate_images', 'batch_generate_videos', 'visual_critic', 'view_images', 'view_video_frames', 'list_workflows', 'run_workflow', 'search_experiences', 'crop_image', 'mark_layout', 'inspect_clips', 'assemble_video'];
   for (const command of ['把这个节点删掉吧', '将选中的图重命名为S01', '把标题改成第一版和最终版']) {
     assert.deepEqual(await skills.match(command, allTools), [], `unexpected match for ${command}`);
   }
@@ -136,7 +136,7 @@ test('skill matching ignores generic Chinese UI commands, matches domain bigrams
   assert.ok(photo.some((s) => s.id === 'product-photography' || s.id === 'lighting'));
   const restore = await skills.match('老照片修复', allTools);
   assert.equal(restore[0]?.id, 'image-restoration');
-  const noVisionCatalog = await skills.catalog(['read_guide', 'list_workflows', 'search_experiences']);
+  const noVisionCatalog = await skills.catalog(['read_skill', 'list_workflows', 'search_experiences']);
   assert.match(noVisionCatalog, /prompt-engineering/);
   assert.doesNotMatch(noVisionCatalog, /product-photography/);
 });
@@ -168,4 +168,55 @@ test('SkillEngine cache invalidates when user skills are added, edited directly 
 
   await rm(join(root, 'alpha'), { recursive: true, force: true });
   assert.deepEqual((await skills.list()).map((s) => s.id), ['beta']);
+});
+
+test('BM25 experience retrieval ignores stopword/single-char noise and favors rare domain matches', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'kynflow-exp-bm25-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ExperienceStore(dir);
+  await store.record('b', 's', { task: '把这个节点删掉然后重命名', strategy: '不要使用这个做法', outcome: 'failure', itemIds: ['x1'] });
+  await store.record('b', 's', { task: '画一张漫画风格的人物草图', strategy: '多图拼接生成线稿', outcome: 'success', itemIds: ['x2'] });
+  const target = await store.record('b', 's', { task: '玻璃香水瓶暗调反射保留LUNE标签', strategy: '使用暗背景长条反射光避免遮住文字', outcome: 'success', itemIds: ['x3'] });
+  assert.deepEqual(await store.search('把这个节点删掉'), []);
+  assert.deepEqual(await store.search('删除选中节点并重命名'), []);
+  assert.deepEqual(await store.search('油画展厅里的大人拼图'), []);
+  const hits = await store.search('香水瓶 标签 LUNE');
+  assert.equal(hits[0]?.id, target.id);
+});
+
+test('optional Embedder enables semantic search for skills and experiences and degrades cleanly on failure', async (t) => {
+  const skillRoot = await mkdtemp(join(tmpdir(), 'kynflow-skill-embed-'));
+  const expDir = await mkdtemp(join(tmpdir(), 'kynflow-exp-embed-'));
+  t.after(async () => {
+    await Promise.all([rm(skillRoot, { recursive: true, force: true }), rm(expDir, { recursive: true, force: true })]);
+  });
+  await mkdir(join(skillRoot, 'glassware'));
+  await writeFile(join(skillRoot, 'glassware', 'SKILL.md'), '---\nname: 玻璃器皿摄影\ndescription: 透明瓶身暗调轮廓反射与液面表现\n---\n暗 background 轮廓。');
+
+  const embedder = {
+    model: 'fake-embed-v1',
+    async embed(texts: string[]) {
+      return texts.map((text) => (/amber|perfume|玻璃|香水/.test(text) ? [1, 0] : [0, 1]));
+    },
+  };
+  const skills = new SkillEngine(skillRoot, join(skillRoot, 'none'), embedder);
+  const matched = await skills.match('amber bottle lighting', []);
+  assert.equal(matched[0]?.id, 'glassware', 'semantic vector matches even without lexical overlap');
+
+  const broken = {
+    model: 'broken-embed',
+    async embed(): Promise<number[][]> {
+      throw new Error('embedding endpoint down');
+    },
+  };
+  skills.setEmbedder(broken);
+  assert.deepEqual(await skills.match('amber bottle lighting', []), []);
+  assert.equal((await skills.match('玻璃器皿摄影', []))[0]?.id, 'glassware', 'lexical BM25 still works when embedder fails');
+
+  const store = new ExperienceStore(expDir, embedder);
+  const exp = await store.record('b', 's', { task: '玻璃瓶侧面补光', strategy: '长条柔光箱轮廓高光', outcome: 'success', itemIds: ['img1'] });
+  assert.equal((await store.search('amber perfume bottle'))[0]?.id, exp.id);
+  store.setEmbedder(broken);
+  assert.deepEqual(await store.search('amber perfume bottle'), []);
+  assert.equal((await store.search('玻璃瓶 柔光箱'))[0]?.id, exp.id);
 });

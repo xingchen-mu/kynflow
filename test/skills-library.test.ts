@@ -20,7 +20,7 @@ test('every builtin skill loads and declares tools available in the canvas harne
   type Deps = Parameters<typeof canvasTools>[0];
   type Writer = Parameters<typeof canvasTools>[1];
   const tools = new Set([
-    ...canvasTools({} as Deps, {} as Writer),
+    ...canvasTools({} as Deps, {} as Writer).filter((t) => t.name !== 'read_guide'),
     ...harnessTools({} as Deps, engine, new ExperienceStore('/unused')),
   ].map((t) => t.name));
   for (const skill of catalog) {
@@ -84,4 +84,39 @@ test('quality scenarios refer to real skills and review dimensions without claim
     }
   }
   assert.deepEqual([...covered].sort(), [...catalog].sort(), 'each builtin needs a realistic quality scenario');
+});
+
+test('SkillEngine.read unifies guides, guide sections, and skill-to-guide section aliases', async () => {
+  const full = await engine.read('short_drama');
+  assert.match(full, /# 短剧手册/);
+  const sec = await engine.read('qwen_image', undefined, 'i2i');
+  assert.match(sec, /^## 带参考图/);
+  const aliasSec = await engine.read('short-drama', undefined, 'shots');
+  assert.match(aliasSec, /^## 2\. 分镜表/);
+  await assert.rejects(() => engine.read('short_drama', 'references/foo.md'), /section/);
+  await assert.rejects(() => engine.read('short_drama', undefined, 'nonexistent'), /shots/);
+});
+
+test('SkillEngine.match hits expected skills across all 15 quality cases and rejects generic UI commands', async () => {
+  type Deps = Parameters<typeof canvasTools>[0];
+  type Writer = Parameters<typeof canvasTools>[1];
+  const available = [
+    ...canvasTools({} as Deps, {} as Writer).filter((t) => t.name !== 'read_guide'),
+    ...harnessTools({} as Deps, engine, new ExperienceStore('/unused')),
+  ].map((t) => t.name);
+
+  for (const command of ['把这个节点删掉吧', '将选中的图重命名为S01', '把标题改成第一版和最终版']) {
+    assert.deepEqual(await engine.match(command, available), [], `unexpected match for ${command}`);
+  }
+
+  const product = JSON.parse(await engine.read('product-photography', 'references/quality-cases.json'));
+  const crossSkill = JSON.parse(await readFile(new URL('./fixtures/skill-quality-cases.json', import.meta.url), 'utf8'));
+  const cases = [...(product.cases as QualityCase[]), ...(crossSkill.cases as QualityCase[])];
+  for (const scenario of cases) {
+    const matched = (await engine.match(scenario.request, available)).map((s) => s.id);
+    assert.ok(
+      matched.some((id) => scenario.skills.includes(id)),
+      `${scenario.id}: expected one of [${scenario.skills.join(', ')}], got [${matched.join(', ')}]`,
+    );
+  }
 });

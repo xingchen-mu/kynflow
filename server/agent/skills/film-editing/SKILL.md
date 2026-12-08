@@ -2,6 +2,7 @@
 name: 视频剪辑与成片
 description: 已有视频片段的选段、节奏、动作切点、对白保留和字幕成片；按实际时长与声音证据剪辑，明确调色配乐能力边界。
 tools: inspect_clips, assemble_video, visual_critic
+triggers: 剪辑, 剪成一条, 成片, 选段, 切点, 保留台词, 对白, 字幕, 烧字幕, 拼接
 ---
 # 视频剪辑与成片
 

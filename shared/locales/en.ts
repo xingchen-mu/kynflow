@@ -12,7 +12,6 @@ export const EN: Record<string, Translation> = {
   '验收备注（可选）': 'Review note (optional)',
   '反馈已记录，发送消息继续': 'Feedback saved. Send a message to continue.',
   '验证任务': 'Validate task',
-  '读取工具能力': 'Read tool capabilities',
   '读取任务图': 'Read task graph',
   '更新任务图': 'Update task graph',
   '查看专业技能': 'List creative skills',
@@ -1372,6 +1371,15 @@ export const EN: Record<string, Translation> = {
   '例如 text-embedding-3-small（留空仅关键词检索）': 'e.g. text-embedding-3-small (leave blank for keywords only)',
   '留空则复用上方 Base URL': 'Leave blank to reuse the Base URL above',
   '留空则同源时复用上方 API key': 'Leave blank to reuse the API key above on the same origin',
-  '用户确认了方案，计划模式已关闭。\n按方案开始做；多步依赖任务先用 update_task_graph 建立或启动任务图，再用 update_todos 同步面板进度。':
-    'The plan is approved and Plan mode is off.\nCarry it out; for multi-step dependent work, create or start the task graph with update_task_graph and keep panel progress synced with update_todos.',
+  '用户确认了方案，计划模式已关闭。\n按方案开始做；多步依赖任务用 update_task_graph 建立并推进任务图即可（简单步骤可用 update_todos）。':
+    'The plan is approved and Plan mode is off.\nCarry it out; use update_task_graph to create and drive multi-step dependent work (use update_todos for simple flat steps).',
+  视觉输入: 'Vision input',
+  模型支持查看图片: 'Model accepts image inputs',
+  '辅助与审查模型（可选）': 'Auxiliary & critic model (optional)',
+  辅助模型: 'Auxiliary model',
+  '例如 gpt-4o-mini（留空则由主模型承担审查与摘要）': 'e.g. gpt-4o-mini (leave blank to use main model)',
+  '辅助 URL': 'Auxiliary URL',
+  '辅助 Key': 'Auxiliary key',
+  视觉审查: 'Visual critique',
+  '支持独立视觉审查（纯文本主模型也能审图）': 'Supports visual critique (lets text-only main models run visual QA)',
 };

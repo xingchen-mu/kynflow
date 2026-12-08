@@ -7,7 +7,7 @@
 ## 设计决策
 锁瓶型、方盖比例、液面、液色和标签；不补容量与香调。主视觉用轻微三分之四视角，保持正面文字可读。深灰背景，瓶身在左侧偏中，右上为低细节文案区；侧后长条反射勾边，正面留柔和可读层次，深色台面有接触阴影。
 
-先读取 glass-and-perfume.md 与 brand-preservation.md，再查支持产品参考的 image_edit 工作流；Qwen 路径的提示词用 read_guide 的 qwen_image/i2i 规范。比例用工作流参数传，不伪造具体工作流 id 或引用槽位。
+先读取 glass-and-perfume.md 与 brand-preservation.md，再查支持产品参考的 image_edit 工作流；Qwen 路径的提示词用 read_skill 读 qwen_image/i2i 规范。比例用工作流参数传，不伪造具体工作流 id 或引用槽位。
 
 ## 拍摄记录示意
 ```json

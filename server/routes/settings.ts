@@ -56,10 +56,16 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       /** null: back to the default. */
       agentContextWindow?: number | null;
       agentReasoning?: boolean;
+      agentVision?: boolean;
       agentEmbeddingModel?: string;
       agentEmbeddingBaseUrl?: unknown;
       agentEmbeddingApiKey?: string;
       clearAgentEmbeddingApiKey?: boolean;
+      agentAuxModel?: string;
+      agentAuxBaseUrl?: unknown;
+      agentAuxApiKey?: string;
+      clearAgentAuxApiKey?: boolean;
+      agentAuxVision?: boolean;
       modelSource?: unknown;
       modelEndpoint?: string;
       hfToken?: string;
@@ -115,16 +121,23 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
       body.agentApprovalMode !== undefined ||
       body.agentContextWindow !== undefined ||
       body.agentReasoning !== undefined ||
+      body.agentVision !== undefined ||
       body.agentEmbeddingModel !== undefined ||
       body.agentEmbeddingBaseUrl !== undefined ||
       body.agentEmbeddingApiKey !== undefined ||
-      body.clearAgentEmbeddingApiKey === true;
+      body.clearAgentEmbeddingApiKey === true ||
+      body.agentAuxModel !== undefined ||
+      body.agentAuxBaseUrl !== undefined ||
+      body.agentAuxApiKey !== undefined ||
+      body.clearAgentAuxApiKey === true ||
+      body.agentAuxVision !== undefined;
     if (agentChanged) {
       if (body.agentContextWindow !== undefined && body.agentContextWindow !== null && !isContextWindow(body.agentContextWindow)) {
         throw new RequestError(t('上下文长度要填 {min}–{max} 之间的整数（单位 token）', { min: CONTEXT_WINDOW.min, max: CONTEXT_WINDOW.max }));
       }
       const baseUrl = body.agentBaseUrl !== undefined ? normalizeHttpUrl(body.agentBaseUrl) : undefined;
       const embeddingBaseUrl = body.agentEmbeddingBaseUrl !== undefined ? normalizeHttpUrl(body.agentEmbeddingBaseUrl) : undefined;
+      const auxBaseUrl = body.agentAuxBaseUrl !== undefined ? normalizeHttpUrl(body.agentAuxBaseUrl) : undefined;
       // A different model, endpoint or key means reopening conversations; approval and thinking apply in place.
       const model = () => {
         const { approvalMode: _a, thinking: _t, ...rest } = settings.agentConfig();
@@ -140,10 +153,16 @@ export function registerSettingsRoutes(app: Hono, { settings, comfy, assets, cap
         approvalMode: APPROVAL_MODES.includes(body.agentApprovalMode as ApprovalMode) ? body.agentApprovalMode : undefined,
         contextWindow: body.agentContextWindow,
         reasoning: typeof body.agentReasoning === 'boolean' ? body.agentReasoning : undefined,
+        vision: typeof body.agentVision === 'boolean' ? body.agentVision : undefined,
         embeddingModel: typeof body.agentEmbeddingModel === 'string' ? body.agentEmbeddingModel : undefined,
         embeddingBaseUrl,
         embeddingApiKey: typeof body.agentEmbeddingApiKey === 'string' ? body.agentEmbeddingApiKey : undefined,
         clearEmbeddingApiKey: body.clearAgentEmbeddingApiKey === true,
+        auxModel: typeof body.agentAuxModel === 'string' ? body.agentAuxModel : undefined,
+        auxBaseUrl,
+        auxApiKey: typeof body.agentAuxApiKey === 'string' ? body.agentAuxApiKey : undefined,
+        clearAuxApiKey: body.clearAgentAuxApiKey === true,
+        auxVision: typeof body.agentAuxVision === 'boolean' ? body.agentAuxVision : undefined,
       });
       if (model() === before) agent.refreshRuntime();
       else await agent.reconfigure();

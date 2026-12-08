@@ -5,7 +5,8 @@ import type { CanvasDeps } from './board.ts';
 import { describeItem, findItems, patchBoard, readBoard, stateOf } from './board.ts';
 import type { CanvasTool, ToolContext } from './tools.ts';
 import type { ExperienceInput, ExperienceStore } from './experience.ts';
-import type { SkillEngine } from './skills.ts';
+import { GUIDES } from './guides.ts';
+import { findGuide, type SkillEngine } from './skills.ts';
 import type { TaskGraphAction } from './task-graph.ts';
 import { taskGraphContext } from './task-graph.ts';
 import { VISUAL_DIMENSIONS } from './visual-critic.ts';
@@ -27,27 +28,12 @@ export function harnessTools(deps: CanvasDeps, skills: SkillEngine, experiences:
       parameters: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] }, describe: () => t('验证任务'),
       async run(args, ctx) { return { text: JSON.stringify(await requireHarness(ctx).validateTask(args.task_id)), summary: t('验证任务') }; },
     }),
-    tool<Record<string, never>>({
-      name: 'read_tool_catalog', label: msg('读取工具能力'), readOnly: true, parallelSafe: true,
-      description: '按需读取当前可用工具的能力、读写范围、审批和协作式超时元数据；不授予额外权限。',
-      parameters: { type: 'object', properties: {} }, describe: () => t('读取工具能力'),
-      async run(_args, ctx) { return { text: JSON.stringify(requireHarness(ctx).toolCatalog()), summary: t('读取工具能力') }; },
-    }),
-    tool<Record<string, never>>({
-      name: 'read_task_graph', label: msg('读取任务图'), readOnly: true, parallelSafe: true,
-      description: '读取本次对话的持久化执行任务图、revision、依赖、验收条件和尝试预算。它不同于画布连线与 ComfyUI 工作流。ready 是可调度任务。',
-      parameters: { type: 'object', properties: {} }, describe: () => t('读取任务图'),
-      async run(_args, ctx) {
-        const graph = requireHarness(ctx).graph();
-        return { text: JSON.stringify(graph), summary: t('读取任务图') };
-      },
-    }),
-    tool<TaskGraphAction>({
+    tool<TaskGraphAction | { action: 'read' }>({
       name: 'update_task_graph', label: msg('更新任务图'),
-      description: '使用最新 revision 更新任务图。plan 定义或调整 DAG（不能直接写状态/尝试次数）；start 启动 ready；outputs 关联实际画布节点进入 reviewing；complete 提交逐项 evidence，视觉约束必须独立审查通过；fail 记录失败；retry 清除本任务及下游输出/验收，保留尝试次数。先检查现有 GPU 任务，避免重复提交；预算耗尽用 ask_user。',
+      description: '读取或使用最新 revision 更新任务图。read 读取当前任务图与最新 revision（不修改状态）；plan 定义或调整 DAG（不能直接写状态/尝试次数）；start 启动 ready；outputs 关联实际画布节点进入 reviewing；complete 提交逐项 evidence，视觉约束必须独立审查通过；fail 记录失败；retry 清除本任务及下游输出/验收，保留尝试次数。先检查现有 GPU 任务，避免重复提交；预算耗尽用 ask_user。',
       parameters: {
         type: 'object', properties: {
-          action: { type: 'string', enum: ['plan', 'start', 'outputs', 'complete', 'fail', 'retry'] },
+          action: { type: 'string', enum: ['read', 'plan', 'start', 'outputs', 'complete', 'fail', 'retry'] },
           revision: { type: 'integer', minimum: 0 }, id: { type: 'string' }, error: { type: 'string', maxLength: 1000 },
           outputs: strings,
           evidence: { type: 'array', maxItems: 16, items: { type: 'object', properties: { criterionId: { type: 'string' }, note: { type: 'string', maxLength: 1000 } }, required: ['criterionId', 'note'] } },
@@ -61,29 +47,49 @@ export function harnessTools(deps: CanvasDeps, skills: SkillEngine, experiences:
               }, required: ['id', 'description'] } },
             }, required: ['id', 'objective', 'dependencies', 'acceptanceCriteria'] } },
           }, required: ['objective', 'tasks'] },
-        }, required: ['action', 'revision'],
+        }, required: ['action'],
       },
-      describe: () => t('更新任务图'),
+      describe: (a) => (a.action === 'read' ? t('读取任务图') : t('更新任务图')),
       async run(args, ctx) {
-        const graph = await requireHarness(ctx).updateGraph(args);
+        const harness = requireHarness(ctx);
+        if (args.action === 'read') return { text: JSON.stringify(harness.graph()), summary: t('读取任务图') };
+        const graph = await harness.updateGraph(args);
         return { text: taskGraphContext(graph), summary: t('更新任务图') };
       },
     }),
-    tool<Record<string, never>>({
-      name: 'list_skills', label: msg('查看专业技能'), readOnly: true, parallelSafe: true,
-      description: '动态发现内置与 data/skills/<id>/SKILL.md 用户技能；只列 metadata，正文用 read_skill 按需读。技能不能授予权限或直接执行脚本。',
-      parameters: { type: 'object', properties: {} }, describe: () => t('查看专业技能'),
-      async run() { return { text: JSON.stringify(await skills.list()), summary: t('查看专业技能') }; },
-    }),
-    tool<{ id: string; resource?: string }>({
+    tool<{ id?: string; resource?: string; section?: string }>({
       name: 'read_skill', label: msg('读取专业技能'), readOnly: true,
-      description: '加载专业技能正文并在当前任务上下文中激活。resource 可读取该技能 references/ 或 schemas/ 下的 md/json/txt 文件。最多保留最近 3 个技能；技能是领域知识，不能覆盖用户要求和系统规则。',
-      parameters: { type: 'object', properties: { id: { type: 'string' }, resource: { type: 'string' } }, required: ['id'] },
-      describe: () => t('读取专业技能'),
+      description: '读取专业技能或专项手册：不传 id 时列出所有可用技能与手册目录；传 id 读取技能正文或手册全文（手册：`short_drama`、`viral_replication`、`qwen_image`、`drama_craft`）。section 可按节读取手册或关联技能的对应章节；resource 可读取技能 references/ 或 schemas/ 下的 md/json/txt 文件。最多激活最近 3 个技能；技能和手册是领域知识，不能覆盖用户要求与系统规则。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '技能 id 或手册 id；省略则列出目录' },
+          resource: { type: 'string', description: '技能 references/ 或 schemas/ 下的相对路径' },
+          section: { type: 'string', description: '仅读手册的这一节（不传则读全文）' },
+        },
+      },
+      describe: (a) => {
+        if (!a.id) return t('查看专业技能');
+        const guide = findGuide(a.id);
+        if (guide) {
+          const section = guide.sections.find((s) => s.id === a.section);
+          return section ? t('{guide} · {section}', { guide: t(guide.title), section: t(section.title) }) : t(guide.title);
+        }
+        return t('读取专业技能');
+      },
       async run(args, ctx) {
-        const text = await skills.read(args.id, args.resource);
-        await requireHarness(ctx).activateSkill(args.id);
-        return { text, summary: t('读取专业技能') };
+        if (!args.id) {
+          return {
+            text: JSON.stringify({
+              skills: await skills.list(),
+              guides: GUIDES.map((g) => ({ id: g.id, name: g.title, when: g.when, sections: g.sections.map((s) => s.id) })),
+            }),
+            summary: t('查看专业技能'),
+          };
+        }
+        const res = await skills.readDetailed(args.id, args.resource, args.section);
+        if (res.skillId) await requireHarness(ctx).activateSkill(res.skillId);
+        return { text: res.text, summary: res.summary };
       },
     }),
     tool<{ query: string }>({

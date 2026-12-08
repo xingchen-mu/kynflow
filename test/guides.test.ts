@@ -66,9 +66,11 @@ test('every H3 prompt in the video section is complete: first-frame line, then t
   assert.equal(count(/^non_diegetic_music: /gm), examples);
 });
 
-test('the system prompt sends short dramas to the guide, and outside agents get the tool too', () => {
-  assert.match(systemPrompt(true), /read_guide 读完 short_drama 手册/);
-  assert.match(systemPrompt(true), /read_guide 读 qwen_image 手册/);
+test('the system prompt sends short dramas to read_skill in enhanced mode and read_guide in baseline/mcp', () => {
+  assert.match(systemPrompt(true), /read_skill 读完 short_drama 手册/);
+  assert.match(systemPrompt(true), /read_skill 读 qwen_image 手册/);
+  assert.match(systemPrompt(true, false, 'zh', false), /read_guide 读完 short_drama 手册/);
+  assert.match(systemPrompt(false, false, 'zh', true, true), /调用 visual_critic/);
   assert.ok(canvasTools({} as Deps, {} as Writer, 'mcp').some((t) => t.name === 'read_guide'));
 });
 

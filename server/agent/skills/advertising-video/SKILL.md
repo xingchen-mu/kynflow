@@ -1,7 +1,8 @@
 ---
 name: 广告视频
 description: 产品广告、短促宣传片、品牌视频；从卖点和镜头节奏设计到逐镜审查与成片。
-tools: read_guide, write_note, batch_generate_videos, assemble_video, visual_critic
+tools: read_skill, write_note, batch_generate_videos, assemble_video, visual_critic
+triggers: 广告视频, 产品广告, 宣传片, 品牌视频, 卖点, 15秒广告, 短片广告
 ---
 # 广告视频
 
@@ -18,7 +19,7 @@ tools: read_guide, write_note, batch_generate_videos, assemble_video, visual_cri
 
 ## 分阶段执行
 1. 用 write_note 记录创意、逐镜作用、目标剪辑时长与品牌锁定项。分镜阶段按需读 storyboard；产品关键帧阶段读 product-photography。
-2. 先验收关键帧，再做视频。涉及 H3 时用 read_guide 读取 short_drama 的 video 节；可生成时长与参考数以当前工具为准。视频提交沿用当前确认卡，已有授权覆盖时不重复索要。
+2. 先验收关键帧，再做视频。涉及 H3 时用 read_skill 读取 short_drama 的 video 节；可生成时长与参考数以当前工具为准。视频提交沿用当前确认卡，已有授权覆盖时不重复索要。
 3. 运镜按需读 camera-movement；每镜选择可见的主体动作与相机路径，不能把标签旋转到看不清却仍要求全程可读。batch_generate_videos 只提交已准备好的镜头。
 4. 用 visual_critic 对照原产品检验 identity，文字用 text，视频动作与衔接用 temporal。首中尾抽样不足以证明无闪烁；关键动作另用 view_video_frames 查看事件附近。
 5. 成片阶段读 film-editing，用 assemble_video 按真实片段时长裁剪、拼接。工具仅支持硬切、已有音轨与字幕处理，调色、配乐和复杂转场须另有可用工作流才承诺执行。

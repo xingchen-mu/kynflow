@@ -2,6 +2,7 @@
 name: 摄影布光
 description: 产品与人物的主光、补光、轮廓光和背景分离；处理反光、阴影、光源动机与同场光线一致性。
 tools: view_images, visual_critic
+triggers: 布光, 光线, 暗调, 轮廓光, 主光, 补光, 反光, 阴影, 侧光, 雨中光线, 电影光影
 ---
 # 摄影布光
 

@@ -317,6 +317,32 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     assert.equal(clearedEmbedding.status, 200);
     assert.equal((await (await request('/api/settings')).json()).agentEmbeddingApiKeyConfigured, false);
     assert.equal('agentEmbeddingApiKey' in JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')), false);
+    assert.equal((await request('/api/settings', 'PUT', { agentAuxBaseUrl: 'ftp://invalid.example' })).status, 400);
+    assert.equal((await request('/api/settings', 'PUT', { agentAuxBaseUrl: null })).status, 400);
+    const auxRes = await request('/api/settings', 'PUT', {
+      agentVision: false,
+      agentAuxModel: 'critic-vl',
+      agentAuxBaseUrl: 'https://aux.example.com/v1/',
+      agentAuxApiKey: 'aux-secret-key',
+      agentAuxVision: true,
+    });
+    assert.equal(auxRes.status, 200);
+    const auxSettings = await (await request('/api/settings')).json();
+    assert.equal(auxSettings.agentVision, false);
+    assert.equal(auxSettings.agentAuxModel, 'critic-vl');
+    assert.equal(auxSettings.agentAuxBaseUrl, 'https://aux.example.com/v1');
+    assert.equal(auxSettings.agentAuxVision, true);
+    assert.equal(auxSettings.agentAuxApiKeyConfigured, true);
+    assert.equal('agentAuxApiKey' in auxSettings, false);
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')).agentAuxApiKey, 'aux-secret-key');
+    const auxStatus = await (await request('/api/agent/status')).json();
+    assert.equal(auxStatus.vision, false);
+    assert.equal(auxStatus.auxModel, 'custom-aux/critic-vl');
+    assert.equal(auxStatus.canCritique, true);
+    const clearedAux = await request('/api/settings', 'PUT', { clearAgentAuxApiKey: true, agentVision: true, agentAuxModel: '', agentAuxBaseUrl: '' });
+    assert.equal(clearedAux.status, 200);
+    assert.equal((await (await request('/api/settings')).json()).agentAuxApiKeyConfigured, false);
+    assert.equal('agentAuxApiKey' in JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')), false);
     const blocked = await request('/api/tasks', 'POST', { request: { op: 'image.generate', model: 'qwen', prompt: 'test' } });
     assert.equal(blocked.status, 400);
     assert.match((await blocked.json()).error, /commercial/i);
