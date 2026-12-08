@@ -1,5 +1,5 @@
 import { Plus } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { AssetInfo, CanvasItem } from '../../shared/types';
 import { addAssets, addFiles } from '../assets/actions';
 import { THUMB_PX } from '../../shared/media';
@@ -32,11 +32,12 @@ function itemAt(items: CanvasItem[], p: { x: number; y: number }) {
   return [...items].reverse().find((i) => p.x >= i.x && p.x <= i.x + i.w && p.y >= i.y && p.y <= i.y + i.h);
 }
 
-function SelectionLayer({ marquee, showHandles }: { marquee: Rect | null; showHandles: boolean }) {
+const SelectionLayer = memo(function SelectionLayer({ marquee, showHandles }: { marquee: Rect | null; showHandles: boolean }) {
   const items = useStore((s) => s.items);
   const selection = useStore((s) => s.selection);
   const viewport = useStore((s) => s.viewport);
-  const selected = items.filter((i) => selection.includes(i.id));
+  const selectedSet = useMemo(() => new Set(selection), [selection]);
+  const selected = useMemo(() => (selectedSet.size ? items.filter((i) => selectedSet.has(i.id)) : []), [items, selectedSet]);
   const b = boundsOf(selected);
   const s = b && toScreen(viewport, b);
   const single = selected.length === 1 ? selected[0] : null;
@@ -69,7 +70,7 @@ function SelectionLayer({ marquee, showHandles }: { marquee: Rect | null; showHa
       {marquee && <div className="marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} />}
     </div>
   );
-}
+});
 
 export function Canvas() {
   const ref = useRef<HTMLDivElement>(null);
@@ -79,7 +80,6 @@ export function Canvas() {
   const tool = useStore((s) => s.tool);
   const spaceHeld = useStore((s) => s.spaceHeld);
   const editing = useStore((s) => s.editing);
-  const tasks = useStore((s) => s.tasks);
   const drag = useRef<Drag | null>(null);
   const [dragKind, setDragKind] = useState<Drag['kind'] | null>(null);
   const [marquee, setMarquee] = useState<Rect | null>(null);
@@ -392,7 +392,7 @@ export function Canvas() {
         {items.map((it) =>
           // Only what is in or near the view is mounted; originals load once an item is shown large.
           intersects(it, view) || it.id === editing?.itemId ? (
-            <ItemView key={it.id} item={it} task={it.taskId ? tasks[it.taskId] : undefined} full={it.w * viewport.zoom * dpr > THUMB_PX} />
+            <ItemView key={it.id} item={it} full={it.w * viewport.zoom * dpr > THUMB_PX} />
           ) : null,
         )}
         <Links draft={linkDraft} layer="above" hovered={hovered} />

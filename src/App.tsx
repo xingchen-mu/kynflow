@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { Suspense, lazy, useEffect } from 'react';
 import { Canvas } from './canvas/Canvas';
 import { MaskPanel, resizeBrush, undoStroke, useMask } from './editors/MaskEditor';
 import { OutpaintPanel } from './editors/OutpaintEditor';
@@ -16,8 +16,19 @@ import { AgentDock, onAgentEvent, refreshAgent, toggleAgent } from './assistant/
 import { NodeGenerator } from './generation/NodeGenerator';
 import { LeftToolbar } from './canvas/LeftToolbar';
 import { AssetDock, toggleAssets } from './assets/AssetDock';
-import { Lightbox } from './assets/Lightbox';
 import { Modals } from './Modals';
+
+const Lightbox = lazy(() => import('./assets/Lightbox').then((m) => ({ default: m.Lightbox })));
+
+function LightboxHost() {
+  const open = useStore((s) => Boolean(s.lightboxId));
+  if (!open) return null;
+  return (
+    <Suspense fallback={null}>
+      <Lightbox />
+    </Suspense>
+  );
+}
 import { TopBar, ZoomControl } from './projects/TopBar';
 import { DemoBanner } from './components/DemoBanner';
 import { isDemo } from './lib/demo';
@@ -263,7 +274,7 @@ export function App() {
         </div>
         <AgentDock />
       </div>
-      <Lightbox />
+      <LightboxHost />
       <Modals />
       <Toasts />
     </div>
