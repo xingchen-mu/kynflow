@@ -1,7 +1,7 @@
 {
   "name": "kynflow",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "main": "desktop/main.mjs",
   "desktopName": "Kynflow",
   "description": "Kynflow: an agent-driven infinite canvas for ComfyUI. Generate, edit and animate images on a board, with every result linked to its inputs.",
