@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import type { CanvasItem } from '../../shared/types';
 import { IMAGE_LONG_SIDE, VIDEO_LONG_SIDE, inputIds } from './items';
 import { type Rect, displaySize, intersects, visibleRect } from '../../shared/geometry';
@@ -122,7 +123,7 @@ interface LinkView {
  * Rendered twice: quiet links under the items, and the ones that matter right now (selected,
  * generating, being dragged) over them so they never hide behind an unrelated image.
  */
-export function Links({
+export const Links = memo(function Links({
   draft,
   layer,
   hovered,
@@ -138,12 +139,12 @@ export function Links({
   const screen = useStore((s) => s.screen);
   const showLinks = useStore((s) => s.showLinks);
   const pendingOutput = useStore((s) => s.pendingOutput);
-  useStore((s) => s.composer); // slot size follows the composer settings
+  useStore((s) => (s.pendingOutput ? s.composer : null)); // slot size follows the composer settings
 
-  const byId = new Map(items.map((i) => [i.id, i]));
-  const selected = new Set(selection);
+  const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+  const selected = useMemo(() => new Set(selection), [selection]);
   const view = visibleRect(viewport, screen.w, screen.h, 0.35);
-  const views: LinkView[] = [];
+  const shown: LinkView[] = [];
 
   if (showLinks) {
     for (const out of items) {
@@ -156,26 +157,28 @@ export function Links({
         const input = byId.get(id);
         if (!input || input.id === out.id) return;
         if (!intersects(input, view) && !selected.has(input.id) && !selected.has(out.id) && hovered !== input.id && hovered !== out.id) return;
-        const p = linkPath(input, out);
         const focused = selected.has(out.id) || selected.has(id) || hovered === out.id || hovered === id;
         const state = out.error ? 'failed' : !out.asset ? 'pending' : focused ? 'active' : 'idle';
-        views.push({ key: `${id}>${out.id}>${index}`, ...p, label: linkLabel(out, input, index, ids.length), state });
+        const inLayer = layer === 'below' ? state === 'idle' || state === 'failed' : state !== 'idle' && state !== 'failed';
+        if (!inLayer) return;
+        const p = linkPath(input, out);
+        shown.push({ key: `${id}>${out.id}>${index}`, ...p, label: linkLabel(out, input, index, ids.length), state });
       });
     }
   }
 
-  let slot: Rect | null = null;
-  const slotSource = pendingOutput?.from ? byId.get(pendingOutput.from) : undefined;
-  if (pendingOutput && slotSource) {
-    slot = slotRect(slotSource, pendingOutput.at);
-    views.push({ key: 'slot', ...linkPath(slotSource, slot), label: '', state: 'draft' });
-  }
-  const draftSource = draft && byId.get(draft.from);
-  if (draft && draftSource) {
-    views.push({ key: 'draft', ...linkPath(draftSource, { x: draft.x, y: draft.y, w: 0, h: 0 }), label: '', state: 'draft' });
+  if (layer === 'above') {
+    const slotSource = pendingOutput?.from ? byId.get(pendingOutput.from) : undefined;
+    if (pendingOutput && slotSource) {
+      const slot = slotRect(slotSource, pendingOutput.at);
+      shown.push({ key: 'slot', ...linkPath(slotSource, slot), label: '', state: 'draft' });
+    }
+    const draftSource = draft && byId.get(draft.from);
+    if (draft && draftSource) {
+      shown.push({ key: 'draft', ...linkPath(draftSource, { x: draft.x, y: draft.y, w: 0, h: 0 }), label: '', state: 'draft' });
+    }
   }
 
-  const shown = views.filter((v) => (layer === 'below' ? v.state === 'idle' || v.state === 'failed' : v.state !== 'idle' && v.state !== 'failed'));
   if (!shown.length) return null;
   const sw = 1.6 / zoom;
   const r = 3.6 / zoom;
@@ -204,4 +207,4 @@ export function Links({
         ))}
     </>
   );
-}
+});

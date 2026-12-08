@@ -1,7 +1,7 @@
 import { AlertTriangle, Box, Download, FileText, Loader2, MessageSquareText, Music, RotateCcw, Trash2, Volume2, X } from 'lucide-react';
 import { memo, useEffect, useRef, useState } from 'react';
 import { thumbUrl } from '../../shared/media';
-import type { CanvasItem, Task } from '../../shared/types';
+import type { CanvasItem } from '../../shared/types';
 import { cancel, retry } from '../generation/tasks';
 import { api } from '../lib/api';
 import { patchItem, removeItems, updateItems, useStore } from '../store';
@@ -18,7 +18,8 @@ function Elapsed({ since }: { since: number }) {
   return <span className="ph-elapsed">{s >= 60 ? t('{m}分{s}秒', { m: Math.floor(s / 60), s: s % 60 }) : t('{s}秒', { s })}</span>;
 }
 
-function Placeholder({ item, task }: { item: CanvasItem; task?: Task }) {
+function Placeholder({ item }: { item: CanvasItem }) {
+  const task = useStore((s) => (item.taskId ? s.tasks[item.taskId] : undefined));
   const stop = (e: React.PointerEvent) => e.stopPropagation();
   if (item.error) {
     return (
@@ -285,7 +286,7 @@ function NoteView({ item }: { item: CanvasItem }) {
   );
 }
 
-export const ItemView = memo(function ItemView({ item, task, full = true }: { item: CanvasItem; task?: Task; full?: boolean }) {
+export const ItemView = memo(function ItemView({ item, full = true }: { item: CanvasItem; full?: boolean }) {
   if (item.kind === 'text' || item.kind === 'prompt') {
     return (
       <div
@@ -316,7 +317,7 @@ export const ItemView = memo(function ItemView({ item, task, full = true }: { it
           <DocumentView item={item} />
         )
       ) : (
-        <Placeholder item={item} task={task} />
+        <Placeholder item={item} />
       )}
     </div>
   );
