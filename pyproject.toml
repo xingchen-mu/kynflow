@@ -1,7 +1,7 @@
 [project]
 name = "kynflow"
 version = "0.3.0"
-description = "An agent-driven infinite canvas for generating, editing and animating images inside ComfyUI."
+description = "An agent-driven infinite canvas for ComfyUI. Open from View → Kynflow in ComfyUI's top menu (UI extension, no graph node)."
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 classifiers = [
