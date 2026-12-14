@@ -65,7 +65,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "hono": "^4.13.23",
     "image-size": "^2.3.0",
-    "lucide-react": "^1.87.0",
+    "lucide-react": "^1.90.0",
     "nanoid": "^6.0.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -74,16 +74,16 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "concurrently": "^10.1.0",
     "electron": "^39.1.0",
     "electron-builder": "^26.0.12",
-    "playwright-core": "^1.65.2",
+    "playwright-core": "^1.66.0",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   },
   "build": {
     "appId": "com.kynflow.app",
