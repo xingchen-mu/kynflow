@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Project } from '../shared/types.ts';
 import { AgentHub } from './agent/runtime.ts';
+import { ExtAgentHub, formatBoardContext } from './agent/ext-agents/runner.ts';
 import { CanvasMcp, type Presence } from './mcp/server.ts';
 import { AssetStore } from './assets/store.ts';
 import { ComfyClient } from './comfy/client.ts';
@@ -51,7 +52,7 @@ export async function createServices() {
   await Promise.all([assets.init(), projects.init(), series.init(), workflows.init(), presets.init(), tasks.init(), thumbs.init()]);
 
   const events = createEvents();
-  const { projectEvents, agentEvents, revealEvents, downloadEvents } = events;
+  const { projectEvents, agentEvents, extAgentEvents, revealEvents, downloadEvents } = events;
   const models = new ModelInstaller({
     comfy,
     settings,
@@ -71,10 +72,13 @@ export async function createServices() {
     commercialOnly: () => Boolean(settings.value.commercialOnly),
   };
   const agent = new AgentHub(canvasDeps, (e) => agentEvents.emit(e), {}, settings);
+  const extAgents = new ExtAgentHub((e) => extAgentEvents.emit(e), {
+    describeBoard: (projectId, selection) => formatBoardContext(canvasDeps, projectId, selection),
+  });
   const mcp = new CanvasMcp(canvasDeps, () => presence, (projectId, ids) => revealEvents.emit({ projectId, ids }), process.env.npm_package_version ?? 'dev');
   await agent.init();
   return {
-    settings, comfy, assets, projects, series, workflows, presets, thumbs, tasks, agent, mcp, capabilities, models,
+    settings, comfy, assets, projects, series, workflows, presets, thumbs, tasks, agent, extAgents, mcp, capabilities, models,
     ...events,
     setPresence: (next: Presence) => { presence = next; },
   };

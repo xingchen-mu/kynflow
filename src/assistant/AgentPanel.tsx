@@ -1,4 +1,4 @@
-import { ArrowUp, BookOpen, Bot, Brain, Check, CircleAlert, ClipboardCheck, ClipboardList, FoldVertical, History, Loader2, MoreHorizontal, Search, Square, SquarePen, X } from 'lucide-react';
+import { ArrowUp, BookOpen, Bot, Brain, Check, CircleAlert, ClipboardCheck, ClipboardList, FoldVertical, History, Loader2, MoreHorizontal, Plug, RefreshCw, Search, Square, SquarePen, X } from 'lucide-react';
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AgentSkillInfo, AgentUsage, ApprovalMode } from '../../shared/types';
 import { Dropdown } from '../components/Dropdown';
@@ -7,7 +7,7 @@ import { api } from '../lib/api';
 import { toast, useStore } from '../store';
 import { CommandsModal, SlashMenu, type SlashItem, slashItems } from './Commands';
 import { Attached, Entry } from './Entries';
-import { Extensions } from './Extensions';
+import { AgentBrandIcon, Extensions } from './Extensions';
 import { HistoryList } from './HistoryList';
 import { TaskAcceptance } from './TaskAcceptance';
 import { Todos } from './Todos';
@@ -16,7 +16,6 @@ import {
   WIDTH_KEY,
   condenseNow,
   loadCommands,
-  loadExtensions,
   loadSkills,
   newSession,
   openSession,
@@ -28,8 +27,10 @@ import {
   toggleAgent,
   useAgent,
 } from './store';
+import { loadExtStatus, newExtSession, useExtAgent } from './extStore';
 
 export { onAgentEvent, refreshAgent, startReplication, toggleAgent, useAgent } from './store';
+export { onExtAgentEvent } from './extStore';
 
 const FeedbackModal = lazy(() => import('./FeedbackModal').then((m) => ({ default: m.FeedbackModal })));
 const MemoryModal = lazy(() => import('./Memory').then((m) => ({ default: m.MemoryModal })));
@@ -87,6 +88,12 @@ function usageText(u: AgentUsage): string {
 
 export function AgentPanel() {
   const { open, source, status, entries, running, usage, draft, todos, taskGraph, execution, plan, context, commands, skills, pickedSkills, condense, sessionId, sessions } = useAgent();
+  const extAgentId = useExtAgent((s) => s.agentId);
+  const extEntriesLen = useExtAgent((s) => s.entries.length);
+  const extRunning = useExtAgent((s) => s.running);
+  const extStatusLoading = useExtAgent((s) => s.statusLoading);
+  const extHistoryOpen = useExtAgent((s) => s.historyOpen);
+  const extSetupOpen = useExtAgent((s) => s.setupOpen);
   const projectId = useStore((s) => s.projectId);
   const selection = useStore((s) => s.selection);
   const log = useRef<HTMLDivElement>(null);
@@ -130,10 +137,6 @@ export function AgentPanel() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [skillPickerOpen]);
-
-  useEffect(() => {
-    if (open && source === 'extensions' && !useAgent.getState().extensions) void loadExtensions();
-  }, [open, source]);
 
   // Follow the conversation unless the user scrolled up to read.
   useLayoutEffect(() => {
@@ -216,6 +219,12 @@ export function AgentPanel() {
             {status.model.split('/').pop()}
           </span>
         )}
+        {source === 'extensions' && (
+          <span className="agent-model ext-head-badge">
+            <AgentBrandIcon agentId={extAgentId} size={13} />
+            {extAgentId === 'codex' ? 'Codex' : extAgentId === 'claude' ? 'Claude' : 'agy'}
+          </span>
+        )}
         <span className="agent-head-gap" />
         <div className="agent-head-actions">
           {source === 'builtin' && (
@@ -243,6 +252,41 @@ export function AgentPanel() {
                 }}
               >
                 <MoreHorizontal />
+              </button>
+            </>
+          )}
+          {source === 'extensions' && (
+            <>
+              <button
+                className={`icon-btn small ${extHistoryOpen ? 'on' : ''}`}
+                title={t('历史对话')}
+                disabled={!projectId || extRunning}
+                onClick={() => useExtAgent.setState({ setupOpen: false, historyOpen: !extHistoryOpen })}
+              >
+                <History />
+              </button>
+              <button
+                className="icon-btn small"
+                title={t('新对话')}
+                disabled={!extEntriesLen || extRunning}
+                onClick={() => void newExtSession()}
+              >
+                <SquarePen />
+              </button>
+              <button
+                className={`icon-btn small ${extSetupOpen ? 'on' : ''}`}
+                title={t('连接与模型设置')}
+                onClick={() => useExtAgent.setState({ historyOpen: false, setupOpen: !extSetupOpen })}
+              >
+                <Plug />
+              </button>
+              <button
+                className="icon-btn small"
+                title={t('重新检测')}
+                disabled={extStatusLoading}
+                onClick={() => void loadExtStatus(false)}
+              >
+                <RefreshCw className={extStatusLoading ? 'spin' : ''} />
               </button>
             </>
           )}

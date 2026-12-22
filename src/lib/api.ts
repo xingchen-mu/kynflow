@@ -12,6 +12,14 @@ import type {
   ApprovalMode,
   AgentEventData,
   AgentExtension,
+  ExtAgentEffort,
+  ExtAgentEventData,
+  ExtAgentId,
+  ExtAgentInfo,
+  ExtAgentMode,
+  ExtAgentModelList,
+  ExtAgentQuota,
+  ExtAgentView,
   AgentSessionList,
   AgentStatus,
   AgentView,
@@ -189,6 +197,27 @@ const realApi = {
     request<AgentRunTrace>(`/api/agent/${projectId}/traces/${encodeURIComponent(runId)}/feedback`, json('POST', body)),
   agentStatus: () => request<AgentStatus>('/api/agent/status'),
   agentExtensions: () => request<AgentExtension[]>('/api/agent/extensions'),
+  extAgentsStatus: () => request<ExtAgentInfo[]>('/api/ext-agents/status'),
+  extAgentModels: (agentId: ExtAgentId, refresh = false) =>
+    request<ExtAgentModelList>(`/api/ext-agents/${agentId}/models${refresh ? '?refresh=1' : ''}`),
+  extAgentQuota: (agentId: ExtAgentId, refresh = false) =>
+    request<ExtAgentQuota>(`/api/ext-agents/${agentId}/quota${refresh ? '?refresh=1' : ''}`),
+  connectExtAgentMcp: (agentId: ExtAgentId) =>
+    request<{ ok: boolean; output: string; info: ExtAgentInfo }>(`/api/ext-agents/${agentId}/connect-mcp`, { method: 'POST' }),
+  extAgent: (projectId: string, agentId: ExtAgentId) => request<ExtAgentView>(`/api/ext-agents/${projectId}/${agentId}`),
+  sendExtAgent: (
+    projectId: string,
+    agentId: ExtAgentId,
+    body: { text: string; selection: string[]; mode: ExtAgentMode; effort: ExtAgentEffort; model?: string },
+  ) => request<{ ok: true }>(`/api/ext-agents/${projectId}/${agentId}/send`, json('POST', body)),
+  abortExtAgent: (projectId: string, agentId: ExtAgentId) =>
+    request<{ ok: true }>(`/api/ext-agents/${projectId}/${agentId}/abort`, { method: 'POST' }),
+  newExtAgentSession: (projectId: string, agentId: ExtAgentId) =>
+    request<ExtAgentView>(`/api/ext-agents/${projectId}/${agentId}/sessions`, { method: 'POST' }),
+  openExtAgentSession: (projectId: string, agentId: ExtAgentId, sessionId: string) =>
+    request<ExtAgentView>(`/api/ext-agents/${projectId}/${agentId}/sessions/${sessionId}/open`, { method: 'POST' }),
+  deleteExtAgentSession: (projectId: string, agentId: ExtAgentId, sessionId: string) =>
+    request<ExtAgentView>(`/api/ext-agents/${projectId}/${agentId}/sessions/${sessionId}`, { method: 'DELETE' }),
   agent: (projectId: string) => request<AgentView>(`/api/agent/${projectId}`),
   /** The board's conversations: the open one and the ones kept in history. */
   agentSessions: (projectId: string) => request<AgentSessionList>(`/api/agent/${projectId}/sessions`),
@@ -255,6 +284,7 @@ export interface EventHandlers {
   onHello(data: { comfyOnline: boolean; active: Task[] }): void;
   onProject(e: ProjectEvent): void;
   onAgent(e: AgentEventData): void;
+  onExtAgent(e: ExtAgentEventData): void;
   /** Items an outside agent just made, to bring into view. */
   onReveal(e: { projectId: string; ids: string[] }): void;
   /** A model download started, moved on or ended. */
@@ -273,6 +303,7 @@ function realSubscribeEvents(h: EventHandlers): () => void {
   es.addEventListener('comfy', (e) => h.onComfy(JSON.parse((e as MessageEvent).data).online));
   es.addEventListener('project', (e) => h.onProject(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('agent', (e) => h.onAgent(JSON.parse((e as MessageEvent).data)));
+  es.addEventListener('ext-agent', (e) => h.onExtAgent(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('reveal', (e) => h.onReveal(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('download', (e) => h.onDownload(JSON.parse((e as MessageEvent).data)));
   es.onerror = () => h.onConnection(false);

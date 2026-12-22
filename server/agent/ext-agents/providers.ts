@@ -1,0 +1,394 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { ExtAgentEffort, ExtAgentId, ExtAgentInfo, ExtAgentMode } from '../../../shared/types.ts';
+import { config } from '../../config.ts';
+import { findCliBinary, hasKynflowMcp, MCP_URL } from '../extensions.ts';
+
+export const EXT_AGENT_IDS: ExtAgentId[] = ['agy', 'codex', 'claude'];
+
+export interface ExtAgentSpec {
+  id: ExtAgentId;
+  name: string;
+  bin: string;
+  install: string;
+  configPath: string;
+  configs: string[];
+  mcpAutoInject: boolean;
+  connectArgs: (mcpUrl: string) => string[];
+  connectCommand: (mcpUrl: string) => string;
+}
+
+const home = homedir();
+
+export const EXT_AGENT_SPECS: Record<ExtAgentId, ExtAgentSpec> = {
+  agy: {
+    id: 'agy',
+    name: 'agy',
+    bin: 'agy',
+    install: '',
+    configPath: '~/.gemini/config/mcp_config.json',
+    configs: [join(home, '.gemini', 'config', 'mcp_config.json')],
+    mcpAutoInject: false,
+    connectArgs: (url) => ['mcp', 'add', '--type', 'http', 'kynflow', url],
+    connectCommand: (url) => `agy mcp add --type http kynflow ${url}`,
+  },
+  codex: {
+    id: 'codex',
+    name: 'Codex',
+    bin: 'codex',
+    install: 'npm install -g @openai/codex',
+    configPath: '~/.codex/config.toml',
+    configs: [join(home, '.codex', 'config.toml')],
+    mcpAutoInject: true,
+    connectArgs: (url) => ['mcp', 'add', 'kynflow', '--url', url],
+    connectCommand: (url) => `codex mcp add kynflow --url ${url}`,
+  },
+  claude: {
+    id: 'claude',
+    name: 'Claude',
+    bin: 'claude',
+    install: 'npm install -g @anthropic-ai/claude-code',
+    configPath: '~/.claude.json',
+    configs: [join(home, '.claude.json'), join(config.appRoot, '.mcp.json')],
+    mcpAutoInject: true,
+    connectArgs: (url) => ['mcp', 'add', '--transport', 'http', 'kynflow', url],
+    connectCommand: (url) => `claude mcp add --transport http kynflow ${url}`,
+  },
+};
+
+export function isExtAgentId(value: string): value is ExtAgentId {
+  return value === 'agy' || value === 'codex' || value === 'claude';
+}
+
+export function detectExtAgents(mcpUrl = MCP_URL): ExtAgentInfo[] {
+  return EXT_AGENT_IDS.map((id) => {
+    const spec = EXT_AGENT_SPECS[id];
+    const installed = Boolean(findCliBinary(spec.bin));
+    const mcpConfigured = spec.configs.some(hasKynflowMcp);
+    return {
+      id,
+      name: spec.name,
+      bin: spec.bin,
+      installed,
+      mcpConfigured,
+      mcpAutoInject: spec.mcpAutoInject,
+      mcpConnectCommand: spec.connectCommand(mcpUrl),
+      configPath: spec.configPath,
+      install: spec.install,
+    };
+  });
+}
+
+export interface CommandOptions {
+  agentId: ExtAgentId;
+  prompt: string;
+  cliSessionId?: string;
+  mode: ExtAgentMode;
+  effort: ExtAgentEffort;
+  model?: string;
+  mcpUrl: string;
+  mcpConfigured: boolean;
+}
+
+export interface BuiltCommand {
+  args: string[];
+  stdin?: string;
+}
+
+function clampEffortForAgy(effort: ExtAgentEffort): string | null {
+  if (!effort || effort === 'default') return null;
+  if (/^(none|low|medium|high|xhigh|max)$/i.test(effort)) return effort.toLowerCase();
+  return null;
+}
+
+export function buildCliCommand(opts: CommandOptions): BuiltCommand {
+  const { agentId, prompt, cliSessionId, mode, effort, model, mcpUrl, mcpConfigured } = opts;
+
+  if (agentId === 'agy') {
+    const args = ['--output-format', 'stream-json'];
+    if (mode === 'bypass') args.push('--dangerously-skip-permissions');
+    else if (mode === 'plan') args.push('--mode', 'plan');
+    else if (mode === 'acceptEdits') args.push('--mode', 'accept-edits');
+    else args.push('--mode', 'auto');
+
+    const trimmedModel = model?.trim() ?? '';
+    const modelEncodesEffort = /-(none|low|medium|high|xhigh|max)$/i.test(trimmedModel);
+    const mappedEffort = modelEncodesEffort ? null : clampEffortForAgy(effort);
+    if (mappedEffort) args.push('--effort', mappedEffort);
+    if (trimmedModel) args.push('--model', trimmedModel);
+    if (cliSessionId) args.push('--conversation', cliSessionId);
+    // Go flag package requires `--print=<prompt>` so subsequent flags aren't swallowed as the prompt.
+    args.push(`--print=${prompt}`);
+    return { args };
+  }
+
+  if (agentId === 'codex') {
+    const isResume = Boolean(cliSessionId);
+    const args = isResume ? ['exec', 'resume', '--json', '--skip-git-repo-check'] : ['exec', '--json', '--skip-git-repo-check'];
+    if (!isResume) {
+      if (mode === 'bypass') args.push('--dangerously-bypass-approvals-and-sandbox');
+      else if (mode === 'plan') args.push('-s', 'read-only');
+      else if (mode === 'acceptEdits') args.push('-s', 'workspace-write');
+      else args.push('--approve-for-me');
+    } else if (mode === 'bypass') {
+      args.push('--dangerously-bypass-approvals-and-sandbox');
+    } else if (mode === 'plan') {
+      args.push('-c', 'sandbox_mode="read-only"');
+    }
+    if (effort !== 'default') args.push('-c', `model_reasoning_effort="${effort}"`);
+    if (model?.trim()) args.push('-m', model.trim());
+    if (!mcpConfigured) args.push('-c', `mcp_servers.kynflow.url=${JSON.stringify(mcpUrl)}`);
+    if (isResume && cliSessionId) args.push(cliSessionId);
+    args.push('-');
+    return { args, stdin: prompt };
+  }
+
+  // Claude Code
+  const mcpConfig = JSON.stringify({ mcpServers: { kynflow: { type: 'http', url: mcpUrl } } });
+  const args = [
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--mcp-config',
+    mcpConfig,
+  ];
+  if (mode === 'bypass') args.push('--permission-mode', 'bypassPermissions');
+  else if (mode === 'plan') args.push('--permission-mode', 'plan');
+  else if (mode === 'acceptEdits') args.push('--permission-mode', 'acceptEdits');
+  else args.push('--permission-mode', 'auto');
+  if (effort !== 'default') args.push('--effort', effort);
+  if (model?.trim()) args.push('--model', model.trim());
+  if (cliSessionId) args.push('--resume', cliSessionId);
+  return { args, stdin: prompt };
+}
+
+export type ParsedChunk =
+  | { kind: 'session'; id: string }
+  | { kind: 'text_delta'; text: string }
+  | { kind: 'text_full'; text: string }
+  | { kind: 'tool_start'; id: string; name: string; input?: string }
+  | { kind: 'tool_end'; id: string; name?: string; output?: string; isError?: boolean }
+  | { kind: 'error'; message: string }
+  | { kind: 'event'; text: string };
+
+function compactText(value: unknown, limit = 600): string {
+  if (value === undefined || value === null) return '';
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+function asObj(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function extractTextBlocks(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((block) => {
+      const b = asObj(block);
+      if (!b) return '';
+      if (b.type === 'text' && typeof b.text === 'string') return b.text;
+      return '';
+    })
+    .filter(Boolean)
+    .join('');
+}
+
+function parseClaudeLine(obj: Record<string, unknown>): ParsedChunk[] {
+  const out: ParsedChunk[] = [];
+  const sessionId = typeof obj.session_id === 'string' ? obj.session_id : undefined;
+  if (sessionId) out.push({ kind: 'session', id: sessionId });
+
+  const type = String(obj.type ?? '');
+  if (type === 'stream_event') {
+    const ev = asObj(obj.event);
+    const delta = asObj(ev?.delta);
+    if (ev?.type === 'content_block_delta' && delta?.type === 'text_delta' && typeof delta.text === 'string') {
+      out.push({ kind: 'text_delta', text: delta.text });
+    }
+    return out;
+  }
+
+  if (type === 'assistant') {
+    const msg = asObj(obj.message);
+    const content = msg?.content;
+    if (Array.isArray(content)) {
+      const texts: string[] = [];
+      for (const block of content) {
+        const b = asObj(block);
+        if (!b) continue;
+        if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text);
+        else if (b.type === 'tool_use') {
+          const id = String(b.id ?? b.name ?? 'tool');
+          out.push({ kind: 'tool_start', id, name: String(b.name ?? 'tool'), input: compactText(b.input, 400) });
+        }
+      }
+      if (texts.length) out.push({ kind: 'text_full', text: texts.join('') });
+    }
+    return out;
+  }
+
+  if (type === 'user') {
+    const msg = asObj(obj.message);
+    const content = msg?.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        const b = asObj(block);
+        if (b?.type === 'tool_result') {
+          const id = String(b.tool_use_id ?? 'tool');
+          const resultText = typeof b.content === 'string' ? b.content : extractTextBlocks(b.content) || compactText(b.content, 500);
+          out.push({ kind: 'tool_end', id, output: compactText(resultText, 500), isError: Boolean(b.is_error) });
+        }
+      }
+    }
+    return out;
+  }
+
+  if (type === 'result') {
+    if (obj.is_error) {
+      out.push({ kind: 'error', message: compactText(obj.result ?? obj.error ?? 'Execution failed', 500) });
+    } else if (typeof obj.result === 'string' && obj.result) {
+      out.push({ kind: 'text_full', text: obj.result });
+    }
+    return out;
+  }
+
+  if (type === 'error') {
+    out.push({ kind: 'error', message: compactText(asObj(obj.error)?.message ?? obj.message ?? obj.error ?? 'Unknown error', 500) });
+  }
+  return out;
+}
+
+function parseCodexLine(obj: Record<string, unknown>): ParsedChunk[] {
+  const out: ParsedChunk[] = [];
+  const type = String(obj.type ?? '');
+  if (type === 'thread.started' && typeof obj.thread_id === 'string') {
+    out.push({ kind: 'session', id: obj.thread_id });
+    return out;
+  }
+  if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
+    const item = asObj(obj.item);
+    if (!item) return out;
+    const itemType = String(item.type ?? '');
+    const id = String(item.id ?? itemType);
+    if (itemType === 'agent_message' && typeof item.text === 'string') {
+      out.push({ kind: 'text_full', text: item.text });
+      return out;
+    }
+    if (itemType === 'reasoning') return out;
+    if (itemType === 'error') {
+      out.push({ kind: 'error', message: compactText(item.message ?? item.text ?? 'Codex error', 500) });
+      return out;
+    }
+    if (itemType === 'command_execution' || itemType === 'mcp_tool_call' || itemType === 'file_change' || itemType === 'web_search') {
+      const name =
+        itemType === 'mcp_tool_call'
+          ? String(item.tool ? `${item.server ? `${item.server}.` : ''}${item.tool}` : 'mcp')
+          : itemType === 'command_execution'
+            ? 'shell'
+            : itemType;
+      const input =
+        itemType === 'command_execution'
+          ? compactText(item.command, 400)
+          : itemType === 'mcp_tool_call'
+            ? compactText(item.arguments, 400)
+            : compactText(item.changes ?? item.query ?? '', 400);
+      if (type === 'item.started' || type === 'item.updated') {
+        out.push({ kind: 'tool_start', id, name, input });
+      } else {
+        const output = itemType === 'command_execution' ? compactText(item.aggregated_output, 500) : compactText(item.result ?? item.error ?? '', 500);
+        const failed = item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0) || Boolean(item.error);
+        out.push({ kind: 'tool_end', id, name, output, isError: failed });
+      }
+      return out;
+    }
+  }
+  if (type === 'turn.failed' || type === 'error') {
+    out.push({ kind: 'error', message: compactText(asObj(obj.error)?.message ?? obj.message ?? 'Codex error', 500) });
+  }
+  return out;
+}
+
+function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
+  const out: ParsedChunk[] = [];
+  const sid =
+    typeof obj.conversation_id === 'string'
+      ? obj.conversation_id
+      : typeof obj.session_id === 'string'
+        ? obj.session_id
+        : typeof asObj(obj.conversation)?.id === 'string'
+          ? String(asObj(obj.conversation)?.id)
+          : undefined;
+  if (sid) out.push({ kind: 'session', id: sid });
+
+  const type = String(obj.type ?? obj.event ?? '');
+  if (type === 'stream_event') return parseClaudeLine(obj);
+
+  if (type === 'text' || type === 'delta' || type === 'content_delta') {
+    if (typeof obj.text === 'string') out.push({ kind: 'text_delta', text: obj.text });
+    else if (typeof obj.delta === 'string') out.push({ kind: 'text_delta', text: obj.delta });
+    return out;
+  }
+
+  if (type === 'assistant' || type === 'message') {
+    if (typeof obj.text === 'string' && obj.text) {
+      out.push({ kind: 'text_full', text: obj.text });
+    } else {
+      const chunks = parseClaudeLine({ ...obj, type: 'assistant' });
+      out.push(...chunks.filter((c) => c.kind !== 'session'));
+    }
+    return out;
+  }
+
+  if (type === 'tool_use' || type === 'tool_call') {
+    const id = String(obj.id ?? obj.tool_call_id ?? obj.name ?? 'tool');
+    out.push({ kind: 'tool_start', id, name: String(obj.name ?? obj.tool ?? 'tool'), input: compactText(obj.input ?? obj.arguments ?? obj.args, 400) });
+    return out;
+  }
+
+  if (type === 'tool_result') {
+    const id = String(obj.tool_use_id ?? obj.tool_call_id ?? obj.id ?? 'tool');
+    out.push({ kind: 'tool_end', id, output: compactText(obj.output ?? obj.result ?? obj.content, 500), isError: Boolean(obj.is_error || obj.error) });
+    return out;
+  }
+
+  if (type === 'result') {
+    if (obj.is_error || obj.status === 'error') {
+      out.push({ kind: 'error', message: compactText(obj.error ?? obj.result ?? 'agy failed', 500) });
+    } else if (typeof obj.result === 'string' && obj.result) {
+      out.push({ kind: 'text_full', text: obj.result });
+    } else if (typeof obj.response === 'string' && obj.response) {
+      out.push({ kind: 'text_full', text: obj.response });
+    }
+    return out;
+  }
+
+  if (type === 'error') {
+    out.push({ kind: 'error', message: compactText(asObj(obj.error)?.message ?? obj.message ?? obj.error ?? 'agy error', 500) });
+    return out;
+  }
+
+  // Generic fallback for unknown JSON shapes that carry a direct response string.
+  if (typeof obj.delta === 'string' && obj.delta) out.push({ kind: 'text_delta', text: obj.delta });
+  else if (typeof obj.response === 'string' && obj.response) out.push({ kind: 'text_full', text: obj.response });
+  return out;
+}
+
+export function parseStreamLine(agentId: ExtAgentId, rawLine: string): ParsedChunk[] {
+  const line = rawLine.trim();
+  if (!line) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return [{ kind: 'text_delta', text: `${rawLine}\n` }];
+  }
+  const obj = asObj(parsed);
+  if (!obj) return [];
+  if (agentId === 'claude') return parseClaudeLine(obj);
+  if (agentId === 'codex') return parseCodexLine(obj);
+  return parseAgyLine(obj);
+}

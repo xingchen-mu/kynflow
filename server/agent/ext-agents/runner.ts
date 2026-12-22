@@ -1,0 +1,470 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type {
+  ExtAgentEffort,
+  ExtAgentEntry,
+  ExtAgentEventData,
+  ExtAgentId,
+  ExtAgentInfo,
+  ExtAgentMode,
+  ExtAgentSessionInfo,
+  ExtAgentView,
+} from '../../../shared/types.ts';
+import { config } from '../../config.ts';
+import { findCliBinary, hasKynflowMcp, MCP_URL } from '../extensions.ts';
+import { EXT_AGENT_SPECS, buildCliCommand, detectExtAgents, parseStreamLine } from './providers.ts';
+import { listExtAgentModels } from './models.ts';
+
+interface StoredSession {
+  id: string;
+  agentId: ExtAgentId;
+  title: string;
+  cliSessionId?: string;
+  entries: ExtAgentEntry[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface StoreFile {
+  current: string;
+  sessions: StoredSession[];
+}
+
+export interface ExtAgentSendInput {
+  text: string;
+  selection?: string[];
+  mode?: ExtAgentMode;
+  effort?: ExtAgentEffort;
+  model?: string;
+}
+
+import type { CanvasDeps } from '../board.ts';
+import { describeItem, readBoard } from '../board.ts';
+
+export async function formatBoardContext(deps: CanvasDeps, projectId: string, selection: string[]): Promise<string> {
+  const board = await readBoard(deps, projectId);
+  const picked = selection.map((id) => board.items.find((i) => i.id === id)).filter((i) => i !== undefined);
+  return [
+    `当前画布：「${board.name}」（board_id: ${projectId}），共 ${board.items.length} 个节点。`,
+    picked.length
+      ? `用户当前选中了 ${picked.length} 个节点：\n${picked.map((i) => `- ${describeItem(deps, i, 240)}`).join('\n')}`
+      : '用户当前没有选中节点。',
+    '如需读取详情或操作画布，请使用 kynflow MCP 工具。',
+  ].join('\n');
+}
+
+export interface ExtAgentHubOptions {
+  dataDir?: string;
+  mcpUrl?: string;
+  cwd?: string;
+  resolveBin?: (bin: string) => string | null;
+  checkMcp?: (agentId: ExtAgentId) => boolean;
+  describeBoard?: (projectId: string, selection: string[]) => Promise<string>;
+}
+
+const VALID_MODES = new Set<ExtAgentMode>(['auto', 'acceptEdits', 'plan', 'bypass']);
+const VALID_EFFORT_RE = /^[a-z0-9_-]{1,24}$/i;
+
+function safeKey(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function makeTitle(text: string): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '新对话';
+  return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean;
+}
+
+function cliEnv(): NodeJS.ProcessEnv {
+  const home = homedir();
+  const extra = [join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), join(home, '.bun', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  const current = process.env.PATH ?? '';
+  return {
+    ...process.env,
+    PATH: [...extra, current].filter(Boolean).join(':'),
+  };
+}
+
+function toSessionInfo(session: StoredSession, runningId: string | null): ExtAgentSessionInfo {
+  return {
+    id: session.id,
+    agentId: session.agentId,
+    title: session.title,
+    ...(session.cliSessionId ? { cliSessionId: session.cliSessionId } : {}),
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    ...(runningId === session.id ? { running: true } : {}),
+  };
+}
+
+export class ExtAgentHub {
+  private readonly dataDir: string;
+  private readonly mcpUrl: string;
+  private readonly cwd: string;
+  private readonly resolveBin: (bin: string) => string | null;
+  private readonly checkMcp: (agentId: ExtAgentId) => boolean;
+  private readonly describeBoard?: (projectId: string, selection: string[]) => Promise<string>;
+  private readonly stores = new Map<string, StoreFile>();
+  private readonly running = new Map<string, { proc: ChildProcess; sessionId: string; aborted: boolean }>();
+
+  constructor(
+    private readonly emit: (event: ExtAgentEventData) => void,
+    opts: ExtAgentHubOptions = {},
+  ) {
+    this.dataDir = opts.dataDir ?? join(config.dataDir, 'ext-agents');
+    this.mcpUrl = opts.mcpUrl ?? MCP_URL;
+    this.cwd = opts.cwd ?? config.appRoot;
+    this.resolveBin = opts.resolveBin ?? findCliBinary;
+    this.checkMcp = opts.checkMcp ?? ((id) => EXT_AGENT_SPECS[id].configs.some(hasKynflowMcp));
+    this.describeBoard = opts.describeBoard;
+  }
+
+  private key(projectId: string, agentId: ExtAgentId): string {
+    return `${projectId}::${agentId}`;
+  }
+
+  private filePath(projectId: string, agentId: ExtAgentId): string {
+    return join(this.dataDir, `${safeKey(projectId)}__${agentId}.json`);
+  }
+
+  listAgents(): ExtAgentInfo[] {
+    return detectExtAgents(this.mcpUrl).map((info) => ({
+      ...info,
+      installed: Boolean(this.resolveBin(info.bin)),
+      mcpConfigured: this.checkMcp(info.id),
+    }));
+  }
+
+  async connectMcp(agentId: ExtAgentId): Promise<{ ok: boolean; output: string; info: ExtAgentInfo }> {
+    const spec = EXT_AGENT_SPECS[agentId];
+    const bin = this.resolveBin(spec.bin);
+    if (!bin) throw new Error(`${spec.name} CLI 未安装`);
+    const args = spec.connectArgs(this.mcpUrl);
+    const result = await new Promise<{ code: number | null; output: string }>((resolve) => {
+      const child = spawn(bin, args, { cwd: this.cwd, env: cliEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => (out += String(d)));
+      child.stderr.on('data', (d) => (out += String(d)));
+      child.on('error', (err) => resolve({ code: 1, output: err.message }));
+      child.on('close', (code) => resolve({ code, output: out.trim() }));
+    });
+    const info = this.listAgents().find((a) => a.id === agentId)!;
+    const alreadyExists = /already exists/i.test(result.output);
+    return { ok: result.code === 0 || alreadyExists, output: result.output, info };
+  }
+
+  private async loadStore(projectId: string, agentId: ExtAgentId): Promise<StoreFile> {
+    const k = this.key(projectId, agentId);
+    const cached = this.stores.get(k);
+    if (cached) return cached;
+    let store: StoreFile | null = null;
+    try {
+      const raw = JSON.parse(await readFile(this.filePath(projectId, agentId), 'utf8')) as StoreFile;
+      if (raw && Array.isArray(raw.sessions) && raw.sessions.length) store = raw;
+    } catch {
+      /* first run */
+    }
+    if (!store) {
+      const now = Date.now();
+      const first: StoredSession = { id: randomUUID(), agentId, title: '新对话', entries: [], createdAt: now, updatedAt: now };
+      store = { current: first.id, sessions: [first] };
+    }
+    if (!store.sessions.some((s) => s.id === store!.current)) store.current = store.sessions[0].id;
+    this.stores.set(k, store);
+    return store;
+  }
+
+  private async saveStore(projectId: string, agentId: ExtAgentId, store: StoreFile): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true });
+    await writeFile(this.filePath(projectId, agentId), JSON.stringify(store, null, 2));
+  }
+
+  private currentSession(store: StoreFile): StoredSession {
+    return store.sessions.find((s) => s.id === store.current) ?? store.sessions[0];
+  }
+
+  private listInfos(store: StoreFile, projectId: string, agentId: ExtAgentId): ExtAgentSessionInfo[] {
+    const runningId = this.running.get(this.key(projectId, agentId))?.sessionId ?? null;
+    return [...store.sessions].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => toSessionInfo(s, runningId));
+  }
+
+  async view(projectId: string, agentId: ExtAgentId): Promise<ExtAgentView> {
+    const store = await this.loadStore(projectId, agentId);
+    const session = this.currentSession(store);
+    const run = this.running.get(this.key(projectId, agentId));
+    return {
+      projectId,
+      agentId,
+      sessionId: session.id,
+      ...(session.cliSessionId ? { cliSessionId: session.cliSessionId } : {}),
+      entries: session.entries,
+      running: Boolean(run && run.sessionId === session.id),
+      sessions: this.listInfos(store, projectId, agentId),
+    };
+  }
+
+  async newSession(projectId: string, agentId: ExtAgentId): Promise<ExtAgentView> {
+    const k = this.key(projectId, agentId);
+    if (this.running.has(k)) throw new Error('当前对话正在运行，请先停止');
+    const store = await this.loadStore(projectId, agentId);
+    const now = Date.now();
+    const session: StoredSession = { id: randomUUID(), agentId, title: '新对话', entries: [], createdAt: now, updatedAt: now };
+    store.sessions.unshift(session);
+    store.current = session.id;
+    await this.saveStore(projectId, agentId, store);
+    this.emit({ projectId, agentId, sessionId: session.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
+    return this.view(projectId, agentId);
+  }
+
+  async openSession(projectId: string, agentId: ExtAgentId, sessionId: string): Promise<ExtAgentView> {
+    const k = this.key(projectId, agentId);
+    if (this.running.has(k)) throw new Error('当前对话正在运行，请先停止');
+    const store = await this.loadStore(projectId, agentId);
+    const target = store.sessions.find((s) => s.id === sessionId);
+    if (!target) throw new Error('对话不存在');
+    store.current = target.id;
+    await this.saveStore(projectId, agentId, store);
+    this.emit({ projectId, agentId, sessionId: target.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
+    return this.view(projectId, agentId);
+  }
+
+  async deleteSession(projectId: string, agentId: ExtAgentId, sessionId: string): Promise<ExtAgentView> {
+    const k = this.key(projectId, agentId);
+    const run = this.running.get(k);
+    if (run && run.sessionId === sessionId) await this.abort(projectId, agentId);
+    const store = await this.loadStore(projectId, agentId);
+    store.sessions = store.sessions.filter((s) => s.id !== sessionId);
+    if (!store.sessions.length) {
+      const now = Date.now();
+      store.sessions.push({ id: randomUUID(), agentId, title: '新对话', entries: [], createdAt: now, updatedAt: now });
+    }
+    if (!store.sessions.some((s) => s.id === store.current)) store.current = store.sessions[0].id;
+    await this.saveStore(projectId, agentId, store);
+    const session = this.currentSession(store);
+    this.emit({ projectId, agentId, sessionId: session.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
+    return this.view(projectId, agentId);
+  }
+
+  async abort(projectId: string, agentId: ExtAgentId): Promise<void> {
+    const k = this.key(projectId, agentId);
+    const run = this.running.get(k);
+    if (!run) return;
+    run.aborted = true;
+    try {
+      run.proc.kill('SIGTERM');
+    } catch {
+      /* already exited */
+    }
+    const timer = setTimeout(() => {
+      try {
+        if (!run.proc.killed) run.proc.kill('SIGKILL');
+      } catch {
+        /* already exited */
+      }
+    }, 2500);
+    timer.unref?.();
+  }
+
+  async send(projectId: string, agentId: ExtAgentId, input: ExtAgentSendInput): Promise<void> {
+    const text = input.text.trim();
+    if (!text) throw new Error('消息不能为空');
+    const k = this.key(projectId, agentId);
+    if (this.running.has(k)) throw new Error('当前对话正在运行，请等待完成或先停止');
+
+    const spec = EXT_AGENT_SPECS[agentId];
+    const bin = this.resolveBin(spec.bin);
+    if (!bin) throw new Error(`${spec.name} CLI 未安装`);
+
+    const mode: ExtAgentMode = input.mode && VALID_MODES.has(input.mode) ? input.mode : 'auto';
+    const rawEffort = typeof input.effort === 'string' ? input.effort.trim().toLowerCase() : 'default';
+    const effort: ExtAgentEffort = VALID_EFFORT_RE.test(rawEffort) ? rawEffort : 'default';
+    let resolvedModel = input.model?.trim() || undefined;
+    if (agentId === 'agy' && resolvedModel && effort !== 'default') {
+      const catalog = await listExtAgentModels('agy', false).catch(() => null);
+      const fam = catalog?.models.find((m) => m.id === resolvedModel || Object.values(m.effortVariants ?? {}).includes(resolvedModel!));
+      if (fam?.effortVariants?.[effort]) resolvedModel = fam.effortVariants[effort];
+    }
+    const selection = Array.isArray(input.selection) ? input.selection.filter((id) => typeof id === 'string').slice(0, 50) : [];
+
+    const store = await this.loadStore(projectId, agentId);
+    const session = this.currentSession(store);
+    const now = Date.now();
+    if (session.entries.length === 0) session.title = makeTitle(text);
+
+    const userEntry: ExtAgentEntry = {
+      id: randomUUID(),
+      kind: 'user',
+      text,
+      ...(selection.length ? { selection } : {}),
+      at: now,
+    };
+    const assistantEntry: ExtAgentEntry = {
+      id: randomUUID(),
+      kind: 'assistant',
+      text: '',
+      at: now + 1,
+    };
+    session.entries.push(userEntry, assistantEntry);
+    session.updatedAt = now;
+    await this.saveStore(projectId, agentId, store);
+
+    const boardNote = this.describeBoard ? await this.describeBoard(projectId, selection).catch(() => '') : '';
+    const prompt = boardNote ? `[Kynflow 画布上下文]\n${boardNote}\n\n[用户指令]\n${text}` : text;
+    const mcpConfigured = this.checkMcp(agentId);
+    const built = buildCliCommand({
+      agentId,
+      prompt,
+      cliSessionId: session.cliSessionId,
+      mode,
+      effort,
+      model: resolvedModel,
+      mcpUrl: this.mcpUrl,
+      mcpConfigured,
+    });
+
+    const proc = spawn(bin, built.args, {
+      cwd: this.cwd,
+      env: cliEnv(),
+      stdio: [built.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+    const runState = { proc, sessionId: session.id, aborted: false };
+    this.running.set(k, runState);
+
+    this.emit({ projectId, agentId, sessionId: session.id, entry: userEntry, running: true, sessions: this.listInfos(store, projectId, agentId) });
+    this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: true });
+
+    if (built.stdin !== undefined && proc.stdin) {
+      proc.stdin.write(built.stdin);
+      proc.stdin.end();
+    }
+
+    const toolEntries = new Map<string, Extract<ExtAgentEntry, { kind: 'tool' }>>();
+    let buffer = '';
+    let stderr = '';
+    let sawDelta = false;
+    let lastError = '';
+
+    const upsertEntry = (entry: ExtAgentEntry) => {
+      const idx = session.entries.findIndex((e) => e.id === entry.id);
+      if (idx >= 0) session.entries[idx] = entry;
+      else session.entries.push(entry);
+      session.updatedAt = Date.now();
+      this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
+    };
+
+    const handleLine = (line: string) => {
+      const chunks = parseStreamLine(agentId, line);
+      for (const chunk of chunks) {
+        if (chunk.kind === 'session') {
+          if (session.cliSessionId !== chunk.id) {
+            session.cliSessionId = chunk.id;
+            this.emit({ projectId, agentId, sessionId: session.id, cliSessionId: chunk.id, sessions: this.listInfos(store, projectId, agentId) });
+          }
+        } else if (chunk.kind === 'text_delta') {
+          sawDelta = true;
+          assistantEntry.text += chunk.text;
+          upsertEntry(assistantEntry);
+        } else if (chunk.kind === 'text_full') {
+          if (!sawDelta || chunk.text.length >= assistantEntry.text.length) {
+            assistantEntry.text = chunk.text;
+            upsertEntry(assistantEntry);
+          }
+        } else if (chunk.kind === 'tool_start') {
+          const existing = toolEntries.get(chunk.id);
+          const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = existing ?? {
+            id: `tool-${chunk.id}`,
+            kind: 'tool',
+            name: chunk.name,
+            status: 'running',
+            ...(chunk.input ? { input: chunk.input } : {}),
+            at: Date.now(),
+          };
+          if (chunk.input) entry.input = chunk.input;
+          toolEntries.set(chunk.id, entry);
+          // Keep assistant text visually after earlier tool cards by inserting right before the empty tail assistant when needed.
+          const existingIdx = session.entries.findIndex((e) => e.id === entry.id);
+          if (existingIdx < 0) {
+            const assistantIdx = session.entries.findIndex((e) => e.id === assistantEntry.id);
+            if (assistantIdx >= 0 && !assistantEntry.text) session.entries.splice(assistantIdx, 0, entry);
+            else session.entries.push(entry);
+          }
+          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
+        } else if (chunk.kind === 'tool_end') {
+          const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = toolEntries.get(chunk.id) ?? {
+            id: `tool-${chunk.id}`,
+            kind: 'tool',
+            name: chunk.name ?? 'tool',
+            status: 'done',
+            at: Date.now(),
+          };
+          entry.status = chunk.isError ? 'error' : 'done';
+          if (chunk.output) entry.output = chunk.output;
+          toolEntries.set(chunk.id, entry);
+          upsertEntry(entry);
+        } else if (chunk.kind === 'error') {
+          lastError = chunk.message;
+          assistantEntry.error = chunk.message;
+          upsertEntry(assistantEntry);
+        } else if (chunk.kind === 'event') {
+          upsertEntry({ id: randomUUID(), kind: 'event', text: chunk.text, at: Date.now() });
+        }
+      }
+    };
+
+    proc.stdout?.on('data', (chunk) => {
+      buffer += String(chunk);
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        handleLine(line);
+        nl = buffer.indexOf('\n');
+      }
+    });
+    proc.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+      if (stderr.length > 4000) stderr = stderr.slice(-4000);
+    });
+
+    const finalize = async (code: number | null, spawnErr?: Error) => {
+      if (buffer.trim()) {
+        handleLine(buffer);
+        buffer = '';
+      }
+      this.running.delete(k);
+      for (const entry of toolEntries.values()) {
+        if (entry.status === 'running') {
+          entry.status = runState.aborted ? 'error' : 'done';
+          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: false });
+        }
+      }
+      if (spawnErr) {
+        assistantEntry.error = spawnErr.message;
+      } else if (runState.aborted) {
+        if (!assistantEntry.text && !assistantEntry.error) {
+          session.entries.push({ id: randomUUID(), kind: 'event', text: '已停止', at: Date.now() });
+        }
+      } else if (code !== 0 && !lastError) {
+        const cleanErr = stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）`;
+        assistantEntry.error = cleanErr;
+      }
+      // Drop empty placeholder assistant message if stopped cleanly with nothing emitted.
+      if (!assistantEntry.text && !assistantEntry.error) {
+        session.entries = session.entries.filter((e) => e.id !== assistantEntry.id);
+      }
+      session.updatedAt = Date.now();
+      await this.saveStore(projectId, agentId, store).catch(() => {});
+      if (assistantEntry.text || assistantEntry.error) {
+        this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: false, sessions: this.listInfos(store, projectId, agentId) });
+      } else {
+        this.emit({ projectId, agentId, sessionId: session.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
+      }
+    };
+
+    proc.on('error', (err) => void finalize(1, err));
+    proc.on('close', (code) => void finalize(code));
+  }
+}

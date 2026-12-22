@@ -25,6 +25,15 @@ interface Client {
 
 const CLIENTS: Client[] = [
   {
+    id: 'agy',
+    bin: 'agy',
+    install: '',
+    connect: `agy mcp add --type http kynflow ${MCP_URL}`,
+    connectKind: 'command',
+    configs: [join(home, '.gemini', 'config', 'mcp_config.json')],
+    configPath: '~/.gemini/config/mcp_config.json',
+  },
+  {
     id: 'claude',
     bin: 'claude',
     install: 'npm install -g @anthropic-ai/claude-code',
@@ -66,20 +75,43 @@ const CLIENTS: Client[] = [
 /** Homebrew and local bins are often missing from a GUI-launched server's PATH. */
 const EXTRA_BINS = [join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), join(home, '.bun', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
 
-function onPath(bin: string): boolean {
+export function findCliBinary(bin: string): string | null {
   const dirs = [...(process.env.PATH ?? '').split(delimiter).filter(Boolean), ...EXTRA_BINS];
   const suffixes = process.platform === 'win32' ? ['.cmd', '.exe', '.bat', ''] : [''];
-  return dirs.some((dir) => suffixes.some((suffix) => existsSync(join(dir, bin + suffix))));
+  for (const dir of dirs) {
+    for (const suffix of suffixes) {
+      const full = join(dir, bin + suffix);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
 }
 
-/** Reads the client's config, skipping huge files we have no business loading. */
-function mentionsKynflow(file: string): boolean {
+function onPath(bin: string): boolean {
+  return Boolean(findCliBinary(bin));
+}
+
+/** Reads the client's config, checking actual MCP server entries rather than project paths. */
+export function hasKynflowMcp(file: string): boolean {
   try {
     const fd = openSync(file, 'r');
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return false;
-      return /kynflow/i.test(readFileSync(fd, 'utf8'));
+      const text = readFileSync(fd, 'utf8');
+      if (file.endsWith('.toml')) {
+        return /^\s*\[mcp_servers\.["']?kynflow["']?(?:\]|\.)/im.test(text);
+      }
+      if (file.endsWith('.json')) {
+        const parsed = JSON.parse(text) as {
+          mcpServers?: Record<string, unknown>;
+          projects?: Record<string, { mcpServers?: Record<string, unknown> }>;
+        };
+        if (parsed?.mcpServers && 'kynflow' in parsed.mcpServers) return true;
+        const proj = parsed?.projects?.[config.appRoot];
+        return Boolean(proj?.mcpServers && 'kynflow' in proj.mcpServers);
+      }
+      return /kynflow/i.test(text);
     } finally {
       closeSync(fd);
     }
@@ -94,7 +126,7 @@ export function detectExtensions(): AgentExtension[] {
     id,
     bin,
     installed: onPath(bin) || (apps ?? []).some((path) => existsSync(path)),
-    mcpConfigured: configs.some(mentionsKynflow),
+    mcpConfigured: configs.some(hasKynflowMcp),
     configPath,
     install,
     connect,

@@ -17,6 +17,7 @@ import { registerEventsRoutes } from './routes/events.ts';
 import { registerProjectsRoutes } from './routes/projects.ts';
 import { registerSeriesRoutes } from './routes/series.ts';
 import { registerAgentRoutes } from './routes/agent.ts';
+import { registerExtAgentRoutes } from './routes/ext-agents.ts';
 import { registerMcpRoutes } from './routes/mcp.ts';
 import { registerModelsRoutes } from './routes/models.ts';
 
@@ -46,6 +47,7 @@ export function createApp(services: Services) {
   registerProjectsRoutes(app, services);
   registerSeriesRoutes(app, services);
   registerAgentRoutes(app, services);
+  registerExtAgentRoutes(app, services);
   registerMcpRoutes(app, services);
   registerModelsRoutes(app, services);
 
