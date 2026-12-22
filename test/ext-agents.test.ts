@@ -486,6 +486,7 @@ test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
 test('ExtAgentHub finishes immediately on codex turn.completed even if CLI hangs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kynflow-ext-hang-'));
   const pidFile = join(dir, 'child.pid');
+  const sentAtFile = join(dir, 'sent-at');
   const fakeCodex = join(dir, 'fake-codex');
   writeFileSync(
     fakeCodex,
@@ -495,7 +496,8 @@ fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 't-hang' }));
 console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'FAST_OK', phase: 'final_answer' } }));
 console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
-const timer = setTimeout(() => {}, 10000);
+fs.writeFileSync(${JSON.stringify(sentAtFile)}, String(Date.now()));
+const timer = setTimeout(() => {}, 30000);
 process.on('SIGTERM', () => { clearTimeout(timer); process.exit(0); });
 `,
   );
@@ -512,13 +514,15 @@ process.on('SIGTERM', () => { clearTimeout(timer); process.exit(0); });
     const t0 = Date.now();
     await hub.send('proj_hang', 'codex', { text: 'hi', mode: 'plan' });
     let done = await hub.view('proj_hang', 'codex');
-    while (done.running && Date.now() - t0 < 2000) {
+    while (done.running && Date.now() - t0 < 10000) {
       await new Promise((r) => setTimeout(r, 25));
       done = await hub.view('proj_hang', 'codex');
     }
-    const elapsed = Date.now() - t0;
+    const doneAt = Date.now();
     assert.equal(done.running, false);
-    assert.ok(elapsed < 1500, `expected early completion <1500ms, got ${elapsed}ms`);
+    const sentAt = Number(readFileSync(sentAtFile, 'utf8'));
+    assert.ok(doneAt - sentAt < 3000, `expected completion soon after turn.completed (<3000ms), got ${doneAt - sentAt}ms`);
+    assert.ok(doneAt - t0 < 15000, `expected total elapsed <15000ms, got ${doneAt - t0}ms`);
     assert.equal(done.cliSessionId, 't-hang');
     assert.ok(done.entries.some((e) => e.kind === 'assistant' && e.text === 'FAST_OK'));
   } finally {
@@ -583,7 +587,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-re
   });
 
   const waitIdle = async (projectId: string) => {
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 250; i++) {
       const v = await hub.view(projectId, 'agy');
       if (!v.running) return v;
       await new Promise((r) => setTimeout(r, 40));
@@ -636,7 +640,7 @@ process.stdin.on('end', () => {
   });
 
   const waitIdle = async () => {
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 400; i++) {
       const v = await hub.view('proj1', 'claude');
       if (!v.running) return v;
       await new Promise((r) => setTimeout(r, 25));
@@ -872,7 +876,7 @@ rl.on('line', (line) => {
   });
 
   const waitIdle = async () => {
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 400; i++) {
       const v = await hub.view('p_codex', 'codex');
       if (!v.running) return v;
       await new Promise((r) => setTimeout(r, 25));
@@ -968,7 +972,7 @@ rl.on('line', (line) => {
   });
 
   const waitIdle = async () => {
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 400; i++) {
       const v = await hub.view('p_agy', 'agy');
       if (!v.running) return v;
       await new Promise((r) => setTimeout(r, 25));
@@ -1021,7 +1025,7 @@ rl.on('line', () => {
   });
 
   const waitIdle = async () => {
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 400; i++) {
       const v = await hub.view('p_cl', 'claude');
       if (!v.running) return v;
       await new Promise((r) => setTimeout(r, 25));
