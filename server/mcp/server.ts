@@ -60,6 +60,12 @@ export class CanvasMcp {
 
   /** Stateless: a fresh server per request, answered as plain JSON once the call is done. */
   async handle(req: Request): Promise<Response> {
+    if (req.method !== 'POST') {
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null }),
+        { status: 405, headers: { Allow: 'POST', 'Content-Type': 'application/json' } },
+      );
+    }
     const server = new Server({ name: 'kynflow', version: this.version }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [

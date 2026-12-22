@@ -81,6 +81,12 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     }, { accept: 'application/json, text/event-stream' });
     assert.equal(mcp.status, 200);
     assert.match(await mcp.text(), /serverInfo/);
+    const mcpGet = await request('/mcp', 'GET', undefined, { accept: 'text/event-stream' });
+    assert.equal(mcpGet.status, 405);
+    assert.equal(mcpGet.headers.get('allow'), 'POST');
+    const mcpDelete = await request('/mcp', 'DELETE');
+    assert.equal(mcpDelete.status, 405);
+    assert.equal(mcpDelete.headers.get('allow'), 'POST');
     assert.equal((await request('/api/presence', 'PUT', { projectId: 'test-board', selection: [] })).status, 200);
     // Model downloads: status for anyone, starting them only from this machine and only for known files.
     const install = await (await request('/api/models/install')).json();

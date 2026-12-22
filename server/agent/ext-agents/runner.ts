@@ -15,7 +15,8 @@ import type {
 } from '../../../shared/types.ts';
 import { config } from '../../config.ts';
 import { findCliBinary, hasKynflowMcp, MCP_URL } from '../extensions.ts';
-import { EXT_AGENT_SPECS, buildCliCommand, detectExtAgents, parseStreamLine } from './providers.ts';
+import { EXT_AGENT_SPECS, type ParsedChunk, buildCliCommand, detectExtAgents, listOtherCodexMcpServers, parseStreamLine } from './providers.ts';
+import { PersistentWorkerPool, WorkerStartupUnsupportedError } from './workers.ts';
 import { listExtAgentModels } from './models.ts';
 
 interface StoredSession {
@@ -60,6 +61,8 @@ export interface ExtAgentHubOptions {
   dataDir?: string;
   mcpUrl?: string;
   cwd?: string;
+  codexConfigPath?: string;
+  persistent?: boolean;
   resolveBin?: (bin: string) => string | null;
   checkMcp?: (agentId: ExtAgentId) => boolean;
   describeBoard?: (projectId: string, selection: string[]) => Promise<string>;
@@ -67,6 +70,10 @@ export interface ExtAgentHubOptions {
 
 const VALID_MODES = new Set<ExtAgentMode>(['auto', 'acceptEdits', 'plan', 'bypass']);
 const VALID_EFFORT_RE = /^[a-z0-9_-]{1,24}$/i;
+
+export function isTransientAgyStartupError(msg: string): boolean {
+  return /Eligibility check failed.*EOF|invalid model selection.*not recognized as a known model/i.test(msg);
+}
 
 function safeKey(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -104,11 +111,14 @@ export class ExtAgentHub {
   private readonly dataDir: string;
   private readonly mcpUrl: string;
   private readonly cwd: string;
+  private readonly codexConfigPath: string;
+  private readonly persistent: boolean;
   private readonly resolveBin: (bin: string) => string | null;
   private readonly checkMcp: (agentId: ExtAgentId) => boolean;
   private readonly describeBoard?: (projectId: string, selection: string[]) => Promise<string>;
   private readonly stores = new Map<string, StoreFile>();
-  private readonly running = new Map<string, { proc: ChildProcess; sessionId: string; aborted: boolean }>();
+  private readonly running = new Map<string, { sessionId: string; aborted: boolean; abortFn: () => Promise<void> }>();
+  private readonly pool = new PersistentWorkerPool();
 
   constructor(
     private readonly emit: (event: ExtAgentEventData) => void,
@@ -117,9 +127,34 @@ export class ExtAgentHub {
     this.dataDir = opts.dataDir ?? join(config.dataDir, 'ext-agents');
     this.mcpUrl = opts.mcpUrl ?? MCP_URL;
     this.cwd = opts.cwd ?? config.appRoot;
+    this.codexConfigPath = opts.codexConfigPath ?? EXT_AGENT_SPECS.codex.configs[0];
+    this.persistent = opts.persistent ?? !opts.resolveBin;
     this.resolveBin = opts.resolveBin ?? findCliBinary;
     this.checkMcp = opts.checkMcp ?? ((id) => EXT_AGENT_SPECS[id].configs.some(hasKynflowMcp));
     this.describeBoard = opts.describeBoard;
+  }
+
+  warm(agentId: ExtAgentId): void {
+    if (!this.persistent || (agentId !== 'codex' && agentId !== 'agy')) return;
+    const spec = EXT_AGENT_SPECS[agentId];
+    const bin = this.resolveBin(spec.bin);
+    if (!bin) return;
+    this.pool.warm(agentId, {
+      bin,
+      cwd: this.cwd,
+      env: cliEnv(),
+      mcpUrl: this.mcpUrl,
+      mcpConfigured: this.checkMcp(agentId),
+      ...(agentId === 'codex' ? { disabledCodexMcpServers: listOtherCodexMcpServers(this.codexConfigPath) } : {}),
+    });
+  }
+
+  dispose(): void {
+    for (const run of this.running.values()) {
+      run.aborted = true;
+      void run.abortFn().catch(() => {});
+    }
+    this.pool.dispose();
   }
 
   private key(projectId: string, agentId: ExtAgentId): string {
@@ -171,6 +206,10 @@ export class ExtAgentHub {
       const now = Date.now();
       const first: StoredSession = { id: randomUUID(), agentId, title: '新对话', entries: [], createdAt: now, updatedAt: now };
       store = { current: first.id, sessions: [first] };
+    } else if (!this.running.has(k)) {
+      for (const s of store.sessions) {
+        s.entries = s.entries.filter((e) => !(e.kind === 'assistant' && !e.text && !e.error));
+      }
     }
     if (!store.sessions.some((s) => s.id === store!.current)) store.current = store.sessions[0].id;
     this.stores.set(k, store);
@@ -192,6 +231,7 @@ export class ExtAgentHub {
   }
 
   async view(projectId: string, agentId: ExtAgentId): Promise<ExtAgentView> {
+    if (this.persistent && (agentId === 'codex' || agentId === 'agy')) this.warm(agentId);
     const store = await this.loadStore(projectId, agentId);
     const session = this.currentSession(store);
     const run = this.running.get(this.key(projectId, agentId));
@@ -253,19 +293,7 @@ export class ExtAgentHub {
     const run = this.running.get(k);
     if (!run) return;
     run.aborted = true;
-    try {
-      run.proc.kill('SIGTERM');
-    } catch {
-      /* already exited */
-    }
-    const timer = setTimeout(() => {
-      try {
-        if (!run.proc.killed) run.proc.kill('SIGKILL');
-      } catch {
-        /* already exited */
-      }
-    }, 2500);
-    timer.unref?.();
+    await run.abortFn();
   }
 
   async send(projectId: string, agentId: ExtAgentId, input: ExtAgentSendInput): Promise<void> {
@@ -305,6 +333,7 @@ export class ExtAgentHub {
       id: randomUUID(),
       kind: 'assistant',
       text: '',
+      startedAt: now,
       at: now + 1,
     };
     session.entries.push(userEntry, assistantEntry);
@@ -312,8 +341,14 @@ export class ExtAgentHub {
     await this.saveStore(projectId, agentId, store);
 
     const boardNote = this.describeBoard ? await this.describeBoard(projectId, selection).catch(() => '') : '';
-    const prompt = boardNote ? `[Kynflow 画布上下文]\n${boardNote}\n\n[用户指令]\n${text}` : text;
+    const planNote = '当前处于只读计划模式：仅读取和分析，严禁修改画布或本地文件。';
+    const prompt = boardNote
+      ? `[Kynflow 画布上下文]\n${boardNote}${mode === 'plan' ? `\n${planNote}` : ''}\n\n[用户指令]\n${text}`
+      : mode === 'plan'
+        ? `[模式：只读计划 — 仅读取和分析，严禁修改画布或本地文件]\n\n${text}`
+        : text;
     const mcpConfigured = this.checkMcp(agentId);
+    const disabledCodexMcpServers = agentId === 'codex' ? listOtherCodexMcpServers(this.codexConfigPath) : undefined;
     const built = buildCliCommand({
       agentId,
       prompt,
@@ -323,117 +358,105 @@ export class ExtAgentHub {
       model: resolvedModel,
       mcpUrl: this.mcpUrl,
       mcpConfigured,
+      disabledCodexMcpServers,
     });
 
-    const proc = spawn(bin, built.args, {
-      cwd: this.cwd,
-      env: cliEnv(),
-      stdio: [built.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    });
-    const runState = { proc, sessionId: session.id, aborted: false };
+    const runState = { sessionId: session.id, aborted: false, abortFn: async () => {} };
     this.running.set(k, runState);
 
     this.emit({ projectId, agentId, sessionId: session.id, entry: userEntry, running: true, sessions: this.listInfos(store, projectId, agentId) });
     this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: true });
 
-    if (built.stdin !== undefined && proc.stdin) {
-      proc.stdin.write(built.stdin);
-      proc.stdin.end();
-    }
-
     const toolEntries = new Map<string, Extract<ExtAgentEntry, { kind: 'tool' }>>();
+    const toolStarts = new Map<string, number>();
     let buffer = '';
     let stderr = '';
     let sawDelta = false;
     let lastError = '';
+    let finished = false;
 
     const upsertEntry = (entry: ExtAgentEntry) => {
       const idx = session.entries.findIndex((e) => e.id === entry.id);
-      if (idx >= 0) session.entries[idx] = entry;
-      else session.entries.push(entry);
+      if (idx >= 0) {
+        session.entries[idx] = entry;
+      } else if (entry.kind === 'tool' || entry.kind === 'event') {
+        const assistantIdx = session.entries.findIndex((e) => e.id === assistantEntry.id);
+        if (assistantIdx >= 0 && !assistantEntry.text) session.entries.splice(assistantIdx, 0, entry);
+        else session.entries.push(entry);
+      } else {
+        session.entries.push(entry);
+      }
       session.updatedAt = Date.now();
       this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
     };
 
-    const handleLine = (line: string) => {
-      const chunks = parseStreamLine(agentId, line);
-      for (const chunk of chunks) {
-        if (chunk.kind === 'session') {
-          if (session.cliSessionId !== chunk.id) {
-            session.cliSessionId = chunk.id;
-            this.emit({ projectId, agentId, sessionId: session.id, cliSessionId: chunk.id, sessions: this.listInfos(store, projectId, agentId) });
-          }
-        } else if (chunk.kind === 'text_delta') {
-          sawDelta = true;
-          assistantEntry.text += chunk.text;
-          upsertEntry(assistantEntry);
-        } else if (chunk.kind === 'text_full') {
-          if (!sawDelta || chunk.text.length >= assistantEntry.text.length) {
-            assistantEntry.text = chunk.text;
-            upsertEntry(assistantEntry);
-          }
-        } else if (chunk.kind === 'tool_start') {
-          const existing = toolEntries.get(chunk.id);
-          const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = existing ?? {
-            id: `tool-${chunk.id}`,
-            kind: 'tool',
-            name: chunk.name,
-            status: 'running',
-            ...(chunk.input ? { input: chunk.input } : {}),
-            at: Date.now(),
-          };
-          if (chunk.input) entry.input = chunk.input;
-          toolEntries.set(chunk.id, entry);
-          // Keep assistant text visually after earlier tool cards by inserting right before the empty tail assistant when needed.
-          const existingIdx = session.entries.findIndex((e) => e.id === entry.id);
-          if (existingIdx < 0) {
-            const assistantIdx = session.entries.findIndex((e) => e.id === assistantEntry.id);
-            if (assistantIdx >= 0 && !assistantEntry.text) session.entries.splice(assistantIdx, 0, entry);
-            else session.entries.push(entry);
-          }
-          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
-        } else if (chunk.kind === 'tool_end') {
-          const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = toolEntries.get(chunk.id) ?? {
-            id: `tool-${chunk.id}`,
-            kind: 'tool',
-            name: chunk.name ?? 'tool',
-            status: 'done',
-            at: Date.now(),
-          };
-          entry.status = chunk.isError ? 'error' : 'done';
-          if (chunk.output) entry.output = chunk.output;
-          toolEntries.set(chunk.id, entry);
-          upsertEntry(entry);
-        } else if (chunk.kind === 'error') {
-          lastError = chunk.message;
-          assistantEntry.error = chunk.message;
-          upsertEntry(assistantEntry);
-        } else if (chunk.kind === 'event') {
-          upsertEntry({ id: randomUUID(), kind: 'event', text: chunk.text, at: Date.now() });
+    const applyChunk = (chunk: ParsedChunk): boolean => {
+      if (chunk.kind === 'session') {
+        if (session.cliSessionId !== chunk.id) {
+          session.cliSessionId = chunk.id;
+          this.emit({ projectId, agentId, sessionId: session.id, cliSessionId: chunk.id, sessions: this.listInfos(store, projectId, agentId) });
         }
+      } else if (chunk.kind === 'text_delta') {
+        sawDelta = true;
+        assistantEntry.text += chunk.text;
+        upsertEntry(assistantEntry);
+      } else if (chunk.kind === 'text_full') {
+        if (!sawDelta || chunk.text.length >= assistantEntry.text.length) {
+          assistantEntry.text = chunk.text;
+          upsertEntry(assistantEntry);
+        }
+      } else if (chunk.kind === 'tool_start') {
+        if (!toolStarts.has(chunk.id)) toolStarts.set(chunk.id, Date.now());
+        const existing = toolEntries.get(chunk.id);
+        const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = existing ?? {
+          id: `tool-${chunk.id}`,
+          kind: 'tool',
+          name: chunk.name,
+          status: 'running',
+          ...(chunk.input ? { input: chunk.input } : {}),
+          at: Date.now(),
+        };
+        if (chunk.input) entry.input = chunk.input;
+        toolEntries.set(chunk.id, entry);
+        // Keep assistant text visually after earlier tool cards by inserting right before the empty tail assistant when needed.
+        const existingIdx = session.entries.findIndex((e) => e.id === entry.id);
+        if (existingIdx < 0) {
+          const assistantIdx = session.entries.findIndex((e) => e.id === assistantEntry.id);
+          if (assistantIdx >= 0 && !assistantEntry.text) session.entries.splice(assistantIdx, 0, entry);
+          else session.entries.push(entry);
+        }
+        this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
+      } else if (chunk.kind === 'tool_end') {
+        const startedAt = toolStarts.get(chunk.id);
+        const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = toolEntries.get(chunk.id) ?? {
+          id: `tool-${chunk.id}`,
+          kind: 'tool',
+          name: chunk.name ?? 'tool',
+          status: 'done',
+          at: Date.now(),
+        };
+        entry.status = chunk.isError ? 'error' : 'done';
+        if (chunk.output) entry.output = chunk.output;
+        if (chunk.exitCode !== undefined) entry.exitCode = chunk.exitCode;
+        const dur = chunk.durationMs ?? (startedAt ? Date.now() - startedAt : undefined);
+        if (dur !== undefined) entry.durationMs = dur;
+        toolEntries.set(chunk.id, entry);
+        upsertEntry(entry);
+      } else if (chunk.kind === 'error') {
+        lastError = chunk.message;
+        assistantEntry.error = chunk.message;
+        upsertEntry(assistantEntry);
+      } else if (chunk.kind === 'event') {
+        upsertEntry({ id: randomUUID(), kind: 'event', text: chunk.text, at: Date.now() });
+      } else if (chunk.kind === 'turn_done') {
+        return true;
       }
+      return false;
     };
 
-    proc.stdout?.on('data', (chunk) => {
-      buffer += String(chunk);
-      let nl = buffer.indexOf('\n');
-      while (nl >= 0) {
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        handleLine(line);
-        nl = buffer.indexOf('\n');
-      }
-    });
-    proc.stderr?.on('data', (chunk) => {
-      stderr += String(chunk);
-      if (stderr.length > 4000) stderr = stderr.slice(-4000);
-    });
-
-    const finalize = async (code: number | null, spawnErr?: Error) => {
-      if (buffer.trim()) {
-        handleLine(buffer);
-        buffer = '';
-      }
+    const finishRun = async (code: number | null, spawnErr?: Error) => {
+      if (finished) return;
+      finished = true;
       this.running.delete(k);
       for (const entry of toolEntries.values()) {
         if (entry.status === 'running') {
@@ -445,12 +468,13 @@ export class ExtAgentHub {
         assistantEntry.error = spawnErr.message;
       } else if (runState.aborted) {
         if (!assistantEntry.text && !assistantEntry.error) {
-          session.entries.push({ id: randomUUID(), kind: 'event', text: '已停止', at: Date.now() });
+          upsertEntry({ id: randomUUID(), kind: 'event', text: '已停止', at: Date.now() });
         }
       } else if (code !== 0 && !lastError) {
         const cleanErr = stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）`;
         assistantEntry.error = cleanErr;
       }
+      assistantEntry.durationMs = Date.now() - (assistantEntry.startedAt ?? now);
       // Drop empty placeholder assistant message if stopped cleanly with nothing emitted.
       if (!assistantEntry.text && !assistantEntry.error) {
         session.entries = session.entries.filter((e) => e.id !== assistantEntry.id);
@@ -464,7 +488,201 @@ export class ExtAgentHub {
       }
     };
 
-    proc.on('error', (err) => void finalize(1, err));
-    proc.on('close', (code) => void finalize(code));
+    let onTurnDone: (() => void) | null = null;
+    const handleLine = (line: string) => {
+      const chunks = parseStreamLine(agentId, line);
+      let sawTurnDone = false;
+      for (const chunk of chunks) {
+        if (applyChunk(chunk)) sawTurnDone = true;
+      }
+      if (sawTurnDone) onTurnDone?.();
+    };
+
+    const runOneShot = (attempt: number) => {
+      buffer = '';
+      stderr = '';
+      let settled = false;
+      let termTimer: NodeJS.Timeout | undefined;
+      let killTimer: NodeJS.Timeout | undefined;
+      const clearCleanupTimers = () => {
+        if (termTimer) {
+          clearTimeout(termTimer);
+          termTimer = undefined;
+        }
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+      };
+
+      const proc: ChildProcess = spawn(bin, built.args, {
+        cwd: this.cwd,
+        env: cliEnv(),
+        stdio: [built.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
+      runState.abortFn = async () => {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          /* already exited */
+        }
+        const timer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              /* already exited */
+            }
+          }
+        }, 2500);
+        timer.unref?.();
+        proc.once('close', () => clearTimeout(timer));
+      };
+      this.running.set(k, runState);
+
+      if (built.stdin !== undefined && proc.stdin) {
+        proc.stdin.write(built.stdin);
+        proc.stdin.end();
+      }
+
+      proc.stdout?.on('data', (chunk) => {
+        buffer += String(chunk);
+        let nl = buffer.indexOf('\n');
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          handleLine(line);
+          nl = buffer.indexOf('\n');
+        }
+      });
+      proc.stderr?.on('data', (chunk) => {
+        stderr += String(chunk);
+        if (stderr.length > 4000) stderr = stderr.slice(-4000);
+      });
+
+      const finalizeAborted = async () => {
+        await finishRun(null);
+      };
+
+      const finalize = async (code: number | null, spawnErr?: Error) => {
+        clearCleanupTimers();
+        if (settled) return;
+        settled = true;
+        if (buffer.trim()) {
+          handleLine(buffer);
+          buffer = '';
+        }
+        const rawErr = spawnErr
+          ? spawnErr.message
+          : lastError || (code !== 0 ? stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）` : '');
+
+        if (
+          agentId === 'agy' &&
+          attempt === 0 &&
+          !runState.aborted &&
+          !spawnErr &&
+          !assistantEntry.text &&
+          toolEntries.size === 0 &&
+          rawErr &&
+          isTransientAgyStartupError(rawErr)
+        ) {
+          upsertEntry({ id: randomUUID(), kind: 'event', text: '连接波动，正在自动重试…', at: Date.now() });
+          assistantEntry.error = undefined;
+          lastError = '';
+          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: true });
+          const timer = setTimeout(() => {
+            if (!runState.aborted) runOneShot(1);
+            else void finalizeAborted();
+          }, 1200);
+          timer.unref?.();
+          return;
+        }
+
+        await finishRun(code, spawnErr);
+      };
+
+      onTurnDone = () => {
+        if (settled || runState.aborted) return;
+        if (agentId === 'agy' && attempt === 0 && !assistantEntry.text && toolEntries.size === 0 && lastError && isTransientAgyStartupError(lastError)) {
+          return;
+        }
+        settled = true;
+        termTimer = setTimeout(() => {
+          termTimer = undefined;
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill('SIGTERM');
+            } catch {
+              /* already exited */
+            }
+            killTimer = setTimeout(() => {
+              killTimer = undefined;
+              if (proc.exitCode === null && proc.signalCode === null) {
+                try {
+                  proc.kill('SIGKILL');
+                } catch {
+                  /* already exited */
+                }
+              }
+            }, 2500);
+            killTimer.unref?.();
+          }
+        }, 800);
+        termTimer.unref?.();
+        void finishRun(0);
+      };
+
+      proc.on('error', (err) => void finalize(1, err));
+      proc.on('close', (code) => void finalize(code));
+    };
+
+    if (this.persistent && !this.pool.isDisabled(agentId)) {
+      void (async () => {
+        try {
+          const handle = await this.pool.runTurn(
+            {
+              agentId,
+              projectId,
+              sessionId: session.id,
+              cliSessionId: session.cliSessionId,
+              prompt,
+              mode,
+              effort,
+              model: resolvedModel,
+              mcpUrl: this.mcpUrl,
+              mcpConfigured,
+              cwd: this.cwd,
+              bin,
+              env: cliEnv(),
+              disabledCodexMcpServers,
+            },
+            { onChunk: (chunk) => void applyChunk(chunk) },
+          );
+          runState.abortFn = handle.abort;
+          if (runState.aborted) {
+            await handle.abort();
+            await finishRun(null);
+            return;
+          }
+          const result = await handle.done;
+          if (result.error) {
+            lastError = result.error;
+            assistantEntry.error = result.error;
+            upsertEntry(assistantEntry);
+          }
+          await finishRun(result.error ? 1 : 0);
+        } catch (err) {
+          if (err instanceof WorkerStartupUnsupportedError && !runState.aborted) {
+            runOneShot(0);
+            return;
+          }
+          if (runState.aborted) await finishRun(null);
+          else await finishRun(1, err as Error);
+        }
+      })();
+      return;
+    }
+
+    runOneShot(0);
   }
 }

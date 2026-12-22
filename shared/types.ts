@@ -1171,8 +1171,18 @@ export interface ExtAgentQuota {
 
 export type ExtAgentEntry =
   | { id: string; kind: 'user'; text: string; selection?: string[]; at: number }
-  | { id: string; kind: 'assistant'; text: string; error?: string; at: number }
-  | { id: string; kind: 'tool'; name: string; status: 'running' | 'done' | 'error'; input?: string; output?: string; at: number }
+  | { id: string; kind: 'assistant'; text: string; error?: string; startedAt?: number; durationMs?: number; at: number }
+  | {
+      id: string;
+      kind: 'tool';
+      name: string;
+      status: 'running' | 'done' | 'error';
+      input?: string;
+      output?: string;
+      exitCode?: number;
+      durationMs?: number;
+      at: number;
+    }
   | { id: string; kind: 'event'; text: string; at: number };
 
 export interface ExtAgentSessionInfo {

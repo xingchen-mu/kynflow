@@ -17,7 +17,7 @@ try {
 process.on('exit', () => release());
 
 const services = await createServices();
-const { comfy, tasks, assets, comfyStatus, capabilities } = services;
+const { comfy, tasks, assets, comfyStatus, capabilities, extAgents } = services;
 const app = createApp(services);
 
 comfy.connect(
@@ -41,6 +41,7 @@ function shutdown(why: string) {
   if (stopping) return;
   stopping = true;
   console.log(`kynflow server stopping (${why})`);
+  extAgents.dispose();
   void Promise.allSettled([tasks.flush(), assets.flush()]).then(() => process.exit(0));
 }
 

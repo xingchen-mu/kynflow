@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -7,8 +7,14 @@ import type { ExtAgentEventData } from '../shared/types.ts';
 import { hasKynflowMcp } from '../server/agent/extensions.ts';
 import { parseAgyModels, readCodexModels } from '../server/agent/ext-agents/models.ts';
 import { parseAgyQuota, readCodexQuota } from '../server/agent/ext-agents/quota.ts';
-import { buildCliCommand, parseStreamLine } from '../server/agent/ext-agents/providers.ts';
+import {
+  KYNFLOW_READONLY_MCP_TOOLS,
+  buildCliCommand,
+  listOtherCodexMcpServers,
+  parseStreamLine,
+} from '../server/agent/ext-agents/providers.ts';
 import { ExtAgentHub } from '../server/agent/ext-agents/runner.ts';
+import { evaluateAgyPermission } from '../server/agent/ext-agents/workers.ts';
 
 test('hasKynflowMcp ignores project paths and matches real MCP entries', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kynflow-mcp-check-'));
@@ -40,6 +46,35 @@ test('hasKynflowMcp ignores project paths and matches real MCP entries', () => {
   }
 });
 
+test('listOtherCodexMcpServers parses bare and quoted TOML server names', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-codex-cfg-'));
+  try {
+    const file = join(dir, 'config.toml');
+    writeFileSync(
+      file,
+      [
+        '[mcp_servers]',
+        '[mcp_servers.node_repl]',
+        'command = "node"',
+        '[mcp_servers.node_repl.env]',
+        'FOO = "1"',
+        '[mcp_servers.wx-mini-mcp]',
+        'command = "npx"',
+        '[mcp_servers."my.custom"]',
+        'url = "http://127.0.0.1:9999/mcp"',
+        '[mcp_servers.kynflow]',
+        'url = "http://127.0.0.1:8787/mcp"',
+        '[projects."/tmp/mcp_servers.fake"]',
+        'trust_level = "trusted"',
+      ].join('\n'),
+    );
+    assert.deepEqual(listOtherCodexMcpServers(file), ['node_repl', 'wx-mini-mcp', 'my.custom']);
+    assert.deepEqual(listOtherCodexMcpServers(join(dir, 'missing.toml')), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
   const agy = buildCliCommand({
     agentId: 'agy',
@@ -54,11 +89,52 @@ test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
   assert.ok(agy.args.includes('--output-format'));
   assert.ok(agy.args.includes('stream-json'));
   assert.ok(agy.args.includes('--mode') && agy.args.includes('plan'));
+  assert.ok(agy.args.includes('--settings'));
+  const agyPlanSettings = JSON.parse(agy.args[agy.args.indexOf('--settings') + 1]) as { permissions: { allow: string[]; deny: string[] } };
+  assert.ok(agyPlanSettings.permissions.allow.includes('mcp(kynflow/get_context)'));
+  assert.ok(agyPlanSettings.permissions.allow.includes('mcp(kynflow/review_items)'));
+  assert.ok(agyPlanSettings.permissions.allow.includes('mcp(kynflow/wait_for_items)'));
+  assert.ok(!agyPlanSettings.permissions.allow.includes('mcp(kynflow/*)'));
+  assert.ok(agyPlanSettings.permissions.deny.includes('mcp(kynflow/write_note)'));
+  assert.ok(agyPlanSettings.permissions.deny.includes('mcp(kynflow/delete_items)'));
   assert.ok(agy.args.includes('--effort') && agy.args.includes('high'));
   assert.ok(agy.args.includes('--model') && agy.args.includes('gemini-3'));
   assert.ok(agy.args.includes('--conversation') && agy.args.includes('conv-1'));
   assert.equal(agy.args[agy.args.length - 1], '--print=hello board');
   assert.equal(agy.stdin, undefined);
+
+  const agyAuto = buildCliCommand({
+    agentId: 'agy',
+    prompt: 'auto board',
+    mode: 'auto',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  const agyAutoSettings = JSON.parse(agyAuto.args[agyAuto.args.indexOf('--settings') + 1]) as { permissions: { allow: string[] } };
+  assert.deepEqual(agyAutoSettings.permissions.allow, ['mcp(kynflow/*)']);
+
+  const agyAccept = buildCliCommand({
+    agentId: 'agy',
+    prompt: 'edit board',
+    mode: 'acceptEdits',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  const agyAcceptSettings = JSON.parse(agyAccept.args[agyAccept.args.indexOf('--settings') + 1]) as { permissions: { allow: string[] } };
+  assert.deepEqual(agyAcceptSettings.permissions.allow, ['mcp(kynflow/*)']);
+
+  const agyBypass = buildCliCommand({
+    agentId: 'agy',
+    prompt: 'bypass board',
+    mode: 'bypass',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(!agyBypass.args.includes('--settings'));
+  assert.ok(agyBypass.args.includes('--dangerously-skip-permissions'));
 
   const codexNew = buildCliCommand({
     agentId: 'codex',
@@ -67,11 +143,69 @@ test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
     effort: 'medium',
     mcpUrl: 'http://127.0.0.1:8787/mcp',
     mcpConfigured: false,
+    disabledCodexMcpServers: ['node_repl', 'wx-mini-mcp', 'kynflow'],
   });
   assert.deepEqual(codexNew.args.slice(0, 4), ['exec', '--json', '--skip-git-repo-check', '--approve-for-me']);
+  assert.ok(codexNew.args.includes('features.plugins=false'));
+  assert.ok(codexNew.args.includes('features.remote_plugin=false'));
+  assert.ok(codexNew.args.includes('features.apps=false'));
+  assert.ok(codexNew.args.includes('features.hooks=false'));
+  assert.ok(codexNew.args.includes('features.shell_snapshot=false'));
+  assert.ok(codexNew.args.includes('notify=[]'));
+  assert.ok(codexNew.args.includes('mcp_servers.node_repl.enabled=false'));
+  assert.ok(codexNew.args.includes('mcp_servers.wx-mini-mcp.enabled=false'));
+  assert.ok(!codexNew.args.includes('mcp_servers.kynflow.enabled=false'));
   assert.ok(codexNew.args.some((a) => a.includes('mcp_servers.kynflow.url="http://127.0.0.1:8787/mcp"')));
   assert.equal(codexNew.args[codexNew.args.length - 1], '-');
   assert.equal(codexNew.stdin, 'draw a cat');
+
+  const codexAutoResume = buildCliCommand({
+    agentId: 'codex',
+    prompt: 'continue',
+    cliSessionId: 'thread-auto',
+    mode: 'auto',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(codexAutoResume.args.includes('sandbox_mode="workspace-write"'));
+  assert.ok(codexAutoResume.args.includes('approvals_reviewer="auto_review"'));
+
+  const codexAcceptNew = buildCliCommand({
+    agentId: 'codex',
+    prompt: 'edit',
+    mode: 'acceptEdits',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(codexAcceptNew.args.includes('-s') && codexAcceptNew.args.includes('workspace-write'));
+  assert.ok(codexAcceptNew.args.includes('approval_policy="never"'));
+
+  const codexAcceptResume = buildCliCommand({
+    agentId: 'codex',
+    prompt: 'edit again',
+    cliSessionId: 'thread-edit',
+    mode: 'acceptEdits',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(codexAcceptResume.args.includes('sandbox_mode="workspace-write"'));
+  assert.ok(codexAcceptResume.args.includes('approval_policy="never"'));
+
+  const codexPlanNew = buildCliCommand({
+    agentId: 'codex',
+    prompt: 'plan only',
+    mode: 'plan',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(codexPlanNew.args.includes('-s') && codexPlanNew.args.includes('read-only'));
+  assert.ok(codexPlanNew.args.includes('approval_policy="never"'));
+  const planToolsNew = codexPlanNew.args.find((a) => a.startsWith('mcp_servers.kynflow.enabled_tools=')) ?? '';
+  assert.ok(planToolsNew.includes('"get_context"') && !planToolsNew.includes('"write_note"'));
 
   const codexResume = buildCliCommand({
     agentId: 'codex',
@@ -83,6 +217,9 @@ test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
     mcpConfigured: true,
   });
   assert.deepEqual(codexResume.args.slice(0, 3), ['exec', 'resume', '--json']);
+  assert.ok(codexResume.args.includes('sandbox_mode="read-only"'));
+  assert.ok(codexResume.args.includes('approval_policy="never"'));
+  assert.ok(codexResume.args.includes(`mcp_servers.kynflow.enabled_tools=${JSON.stringify(KYNFLOW_READONLY_MCP_TOOLS)}`));
   assert.ok(codexResume.args.includes('thread-99'));
   assert.ok(!codexResume.args.includes('-s'));
 
@@ -99,6 +236,43 @@ test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
   assert.ok(claude.args.includes('--permission-mode') && claude.args.includes('bypassPermissions'));
   assert.ok(claude.args.includes('--resume') && claude.args.includes('sess-7'));
   assert.equal(claude.stdin, 'inspect board');
+
+  const claudeAuto = buildCliCommand({
+    agentId: 'claude',
+    prompt: 'auto',
+    mode: 'auto',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.equal(claudeAuto.args[claudeAuto.args.indexOf('--allowedTools') + 1], 'mcp__kynflow__*');
+
+  const claudeAccept = buildCliCommand({
+    agentId: 'claude',
+    prompt: 'accept',
+    mode: 'acceptEdits',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.equal(claudeAccept.args[claudeAccept.args.indexOf('--allowedTools') + 1], 'mcp__kynflow__*');
+
+  const claudePlan = buildCliCommand({
+    agentId: 'claude',
+    prompt: 'plan',
+    mode: 'plan',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  const claudeAllowed = claudePlan.args[claudePlan.args.indexOf('--allowedTools') + 1] ?? '';
+  const claudeDisallowed = claudePlan.args[claudePlan.args.indexOf('--disallowedTools') + 1] ?? '';
+  assert.ok(claudeAllowed.includes('mcp__kynflow__get_context') && !claudeAllowed.includes('mcp__kynflow__write_note'));
+  assert.ok(
+    claudeDisallowed.includes('mcp__kynflow__write_note') &&
+      claudeDisallowed.includes('mcp__kynflow__generate_image') &&
+      claudeDisallowed.includes('mcp__kynflow__delete_items'),
+  );
 });
 
 test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
@@ -115,6 +289,13 @@ test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
     parseStreamLine('codex', JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Done!' } })),
     [{ kind: 'text_full', text: 'Done!' }],
   );
+  assert.deepEqual(
+    parseStreamLine(
+      'codex',
+      JSON.stringify({ type: 'item.completed', item: { id: 'cmd1', type: 'command_execution', command: 'ls -la', aggregated_output: 'ok', exit_code: 0 } }),
+    ),
+    [{ kind: 'tool_end', id: 'cmd1', name: 'shell', output: 'ok', isError: false, exitCode: 0 }],
+  );
 
   assert.deepEqual(
     parseStreamLine('agy', JSON.stringify({ type: 'tool_use', conversation_id: 'a1', id: 'u1', name: 'get_context', input: {} })),
@@ -123,6 +304,312 @@ test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
       { kind: 'tool_start', id: 'u1', name: 'get_context', input: '{}' },
     ],
   );
+
+  // Real agy 1.6+ stream-json format (`event: "step_update"` and nested `result.response`).
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { conversation_id: 'a2', step_index: 13, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'OK' },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a2' },
+      { kind: 'text_delta', text: 'OK' },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine('agy', JSON.stringify({ event: 'result', result: { conversation_id: 'a2', status: 'SUCCESS', response: 'OK\n' } })),
+    [
+      { kind: 'session', id: 'a2' },
+      { kind: 'text_full', text: 'OK\n' },
+      { kind: 'turn_done' },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine('agy', JSON.stringify({ event: 'result', result: { conversation_id: 'a2', status: 'ERROR', error: 'quota exceeded' } })),
+    [
+      { kind: 'session', id: 'a2' },
+      { kind: 'error', message: 'quota exceeded' },
+    ],
+  );
+
+  // Real agy step_update tool_info schema (including call_mcp_tool -> kynflow.get_context).
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'a3',
+          step_index: 2,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'call_mcp_tool',
+          tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'kynflow', ToolName: 'get_context', Arguments: { verbose: true } } },
+        },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'tool_start', id: '2', name: 'kynflow.get_context', input: JSON.stringify({ verbose: true }, null, 2) },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'a3',
+          step_index: 2,
+          state: 'DONE',
+          step_type: 'tool',
+          tool_name: 'call_mcp_tool',
+          duration_seconds: 0.228,
+          tool_info: {
+            name: 'call_mcp_tool',
+            parameters: { ServerName: 'kynflow', ToolName: 'get_context', Arguments: {} },
+            output: 'board info',
+          },
+        },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'tool_end', id: '2', name: 'kynflow.get_context', output: 'board info', durationMs: 228, isError: false },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'a3',
+          step_index: 2,
+          state: 'ERROR',
+          step_type: 'tool',
+          tool_name: 'call_mcp_tool',
+          tool_info: {
+            name: 'call_mcp_tool',
+            parameters: { ServerName: 'kynflow', ToolName: 'get_context', Arguments: {} },
+            error: { type: 'TOOL_ERROR', message: 'permission denied' },
+          },
+        },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'tool_end', id: '2', name: 'kynflow.get_context', output: 'permission denied', isError: true },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'a3', status: 'SUCCESS', response: '', denied_actions: [{ action: 'mcp', display_name: 'McpTool' }] },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'error', message: '工具权限被拒绝（McpTool），可切换到「跳过审批」或检查 CLI 权限配置' },
+      { kind: 'turn_done' },
+    ],
+  );
+
+  // turn_done markers for early turn finalization (prevents Codex post-turn hangs).
+  assert.deepEqual(parseStreamLine('codex', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10 } })), [{ kind: 'turn_done' }]);
+  assert.deepEqual(parseStreamLine('codex', JSON.stringify({ type: 'turn.failed', error: { message: 'boom' } })), [
+    { kind: 'error', message: 'boom' },
+    { kind: 'turn_done' },
+  ]);
+  assert.deepEqual(parseStreamLine('claude', JSON.stringify({ type: 'result', session_id: 'c3', result: 'Done' })), [
+    { kind: 'session', id: 'c3' },
+    { kind: 'text_full', text: 'Done' },
+    { kind: 'turn_done' },
+  ]);
+
+  // Codex commentary & readable MCP tool result.
+  assert.deepEqual(
+    parseStreamLine(
+      'codex',
+      JSON.stringify({ type: 'item.completed', item: { id: 'm0', type: 'agent_message', phase: 'commentary', text: 'Checking board' } }),
+    ),
+    [{ kind: 'event', text: 'Checking board' }],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'codex',
+      JSON.stringify({
+        type: 'item.completed',
+        item: {
+          id: 'mcp1',
+          type: 'mcp_tool_call',
+          server: 'kynflow',
+          tool: 'get_context',
+          arguments: {},
+          result: { content: [{ type: 'text', text: 'Canvas: Demo' }] },
+          status: 'completed',
+        },
+      }),
+    ),
+    [{ kind: 'tool_end', id: 'mcp1', name: 'kynflow.get_context', output: 'Canvas: Demo', isError: false }],
+  );
+
+  // Claude assistant API error message must become error (not duplicate assistant text).
+  assert.deepEqual(
+    parseStreamLine(
+      'claude',
+      JSON.stringify({
+        type: 'assistant',
+        session_id: 'c2',
+        is_api_error_message: true,
+        message: { content: [{ type: 'text', text: 'API Error: 402 Insufficient Balance' }] },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'c2' },
+      { kind: 'error', message: 'API Error: 402 Insufficient Balance' },
+    ],
+  );
+
+  // Diagnostic non-JSON stdout noise must be ignored.
+  assert.deepEqual(parseStreamLine('agy', 'jetski: no output produced — tool denied'), []);
+  assert.deepEqual(parseStreamLine('agy', 'error: Eligibility check failed: EOF'), []);
+  assert.deepEqual(parseStreamLine('claude', '[claude-code:unrecognized_model] {"model":"x"}'), []);
+  assert.deepEqual(parseStreamLine('codex', '2026-12-22T09:15:09.435977Z ERROR codex_models_manager: timed out'), []);
+});
+
+test('ExtAgentHub finishes immediately on codex turn.completed even if CLI hangs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-ext-hang-'));
+  const pidFile = join(dir, 'child.pid');
+  const sentAtFile = join(dir, 'sent-at');
+  const fakeCodex = join(dir, 'fake-codex');
+  writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 't-hang' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'FAST_OK', phase: 'final_answer' } }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
+fs.writeFileSync(${JSON.stringify(sentAtFile)}, String(Date.now()));
+const timer = setTimeout(() => {}, 30000);
+process.on('SIGTERM', () => { clearTimeout(timer); process.exit(0); });
+`,
+  );
+  chmodSync(fakeCodex, 0o755);
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    codexConfigPath: join(dir, 'missing.toml'),
+    resolveBin: () => fakeCodex,
+    checkMcp: () => true,
+  });
+
+  try {
+    const t0 = Date.now();
+    await hub.send('proj_hang', 'codex', { text: 'hi', mode: 'plan' });
+    let done = await hub.view('proj_hang', 'codex');
+    while (done.running && Date.now() - t0 < 10000) {
+      await new Promise((r) => setTimeout(r, 25));
+      done = await hub.view('proj_hang', 'codex');
+    }
+    const doneAt = Date.now();
+    assert.equal(done.running, false);
+    const sentAt = Number(readFileSync(sentAtFile, 'utf8'));
+    assert.ok(doneAt - sentAt < 3000, `expected completion soon after turn.completed (<3000ms), got ${doneAt - sentAt}ms`);
+    assert.ok(doneAt - t0 < 15000, `expected total elapsed <15000ms, got ${doneAt - t0}ms`);
+    assert.equal(done.cliSessionId, 't-hang');
+    assert.ok(done.entries.some((e) => e.kind === 'assistant' && e.text === 'FAST_OK'));
+  } finally {
+    try {
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      if (pid > 0) process.kill(pid, 'SIGTERM');
+    } catch {
+      /* already exited */
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ExtAgentHub retries once on transient agy startup error and cleans empty placeholders', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-ext-retry-'));
+  const dataDir = join(dir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const counterFile = join(dir, 'count');
+  const fakeAgy = join(dir, 'fake-agy');
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const count = fs.existsSync(${JSON.stringify(counterFile)}) ? Number(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0;
+fs.writeFileSync(${JSON.stringify(counterFile)}, String(count + 1));
+if (count === 0) {
+  console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'invalid model selection (--model "gemini-helium-medium" --effort ""): model gemini-helium-medium is not recognized as a known model or custom model in settings' } }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-retry-1', step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'RETRY_OK' } }));
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-retry-1', status: 'SUCCESS', response: 'RETRY_OK' } }));
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  // Seed an orphaned empty assistant entry on disk.
+  writeFileSync(
+    join(dataDir, 'proj_clean__agy.json'),
+    JSON.stringify({
+      current: 's1',
+      sessions: [
+        {
+          id: 's1',
+          agentId: 'agy',
+          title: 'old',
+          createdAt: 1,
+          updatedAt: 1,
+          entries: [
+            { id: 'u1', kind: 'user', text: 'hi', at: 1 },
+            { id: 'a_empty', kind: 'assistant', text: '', at: 2 },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const events: ExtAgentEventData[] = [];
+  const hub = new ExtAgentHub((e) => events.push(e), {
+    dataDir,
+    resolveBin: () => fakeAgy,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async (projectId: string) => {
+    for (let i = 0; i < 250; i++) {
+      const v = await hub.view(projectId, 'agy');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error('timed out waiting for fake agy retry');
+  };
+
+  try {
+    const cleaned = await hub.view('proj_clean', 'agy');
+    assert.equal(cleaned.entries.length, 1);
+    assert.equal(cleaned.entries[0].kind, 'user');
+
+    await hub.send('proj_retry', 'agy', { text: 'test retry', mode: 'auto', model: 'gemini-helium-medium' });
+    const done = await waitIdle('proj_retry');
+    assert.equal(Number(readFileSync(counterFile, 'utf8')), 2);
+    assert.equal(done.cliSessionId, 'agy-retry-1');
+    assert.ok(done.entries.some((e) => e.kind === 'event' && e.text.includes('重试')));
+    assert.ok(done.entries.some((e) => e.kind === 'assistant' && e.text === 'RETRY_OK' && !e.error));
+    assert.ok(existsSync(join(dataDir, 'proj_retry__agy.json')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('ExtAgentHub streams output, persists cliSessionId, and resumes turns', async () => {
@@ -153,7 +640,7 @@ process.stdin.on('end', () => {
   });
 
   const waitIdle = async () => {
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 400; i++) {
       const v = await hub.view('proj1', 'claude');
       if (!v.running) return v;
       await new Promise((r) => setTimeout(r, 25));
@@ -300,6 +787,265 @@ test('parseAgyQuota and readCodexQuota parse 5h and weekly limits', () => {
     assert.equal(codex.buckets[1].window, 'weekly');
     assert.ok(Math.abs(codex.buckets[1].remainingFraction - 0.39) < 1e-6);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evaluateAgyPermission enforces all four modes for Kynflow MCP and local tools', () => {
+  const opts = [
+    { optionId: 'allow', kind: 'allow_once' },
+    { optionId: 'reject', kind: 'reject_once' },
+  ];
+  const mcpCall = (toolName: string) => ({
+    toolCall: { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} } },
+    options: opts,
+  });
+  const localCall = (name: string, kind: string) => ({ toolCall: { name, kind, args: {} }, options: opts });
+  const outcomeOf = (mode: 'auto' | 'acceptEdits' | 'plan' | 'bypass', params: Parameters<typeof evaluateAgyPermission>[1]) => {
+    const res = evaluateAgyPermission(mode, params).outcome;
+    return res.outcome === 'selected' ? res.optionId : 'cancelled';
+  };
+
+  assert.equal(outcomeOf('bypass', mcpCall('delete_items')), 'allow');
+  assert.equal(outcomeOf('bypass', localCall('rm', 'delete')), 'allow');
+
+  assert.equal(outcomeOf('plan', mcpCall('get_context')), 'allow');
+  assert.equal(outcomeOf('plan', mcpCall('write_note')), 'reject');
+  assert.equal(outcomeOf('plan', mcpCall('delete_items')), 'reject');
+  assert.equal(outcomeOf('plan', localCall('read_file', 'read')), 'allow');
+  assert.equal(outcomeOf('plan', localCall('edit_file', 'edit')), 'reject');
+  assert.equal(outcomeOf('plan', localCall('run_command', 'execute')), 'reject');
+
+  assert.equal(outcomeOf('acceptEdits', mcpCall('write_note')), 'allow');
+  assert.equal(outcomeOf('acceptEdits', localCall('read_file', 'read')), 'allow');
+  assert.equal(outcomeOf('acceptEdits', localCall('edit_file', 'edit')), 'allow');
+  assert.equal(outcomeOf('acceptEdits', localCall('run_command', 'execute')), 'reject');
+  assert.equal(outcomeOf('acceptEdits', localCall('rm', 'delete')), 'reject');
+
+  assert.equal(outcomeOf('auto', mcpCall('write_note')), 'allow');
+  assert.equal(outcomeOf('auto', localCall('run_command', 'execute')), 'allow');
+  assert.equal(outcomeOf('auto', localCall('rm', 'delete')), 'reject');
+});
+
+test('ExtAgentHub reuses persistent codex app-server across turns and restarts for plan mode', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-codex-app-'));
+  const logFile = join(dir, 'events.jsonl');
+  const fakeCodex = join(dir, 'fake-codex');
+  writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const rl = require('readline').createInterface({ input: process.stdin });
+const rec = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2), ...entry }) + '\\n');
+let turnN = 0;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (!msg.method) return;
+  rec({ method: msg.method, id: msg.id });
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake' } }));
+  } else if (msg.method === 'thread/start') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-1' } } }));
+  } else if (msg.method === 'thread/resume') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params.threadId } } }));
+  } else if (msg.method === 'turn/start') {
+    turnN++;
+    const tid = 'turn-' + turnN;
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/started', params: { item: { id: 'c' + tid, type: 'agentMessage', phase: 'commentary' } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'c' + tid, delta: 'IGNORE_COMMENTARY' } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'c' + tid, type: 'agentMessage', phase: 'commentary', text: 'Checking' } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/started', params: { item: { id: 'mcp' + tid, type: 'mcpToolCall', server: 'kynflow', tool: 'get_context', arguments: {} } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'mcp' + tid, type: 'mcpToolCall', server: 'kynflow', tool: 'get_context', status: 'completed', durationMs: 12, result: { content: [{ type: 'text', text: 'Board OK' }] } } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/started', params: { item: { id: 'a' + tid, type: 'agentMessage', phase: 'final_answer' } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'a' + tid, delta: 'PID:' + process.pid + ':' } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'a' + tid, delta: tid } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: tid, status: 'completed' } } }));
+  }
+});
+`,
+  );
+  chmodSync(fakeCodex, 0o755);
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    codexConfigPath: join(dir, 'missing.toml'),
+    persistent: true,
+    resolveBin: () => fakeCodex,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async () => {
+    for (let i = 0; i < 400; i++) {
+      const v = await hub.view('p_codex', 'codex');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for fake codex app-server');
+  };
+
+  try {
+    await hub.send('p_codex', 'codex', { text: 'one', mode: 'auto', model: 'gpt-6.3-astra', effort: 'low' });
+    const v1 = await waitIdle();
+    assert.equal(v1.cliSessionId, 'thr-1');
+    const a1 = v1.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a1 && a1.kind === 'assistant' && a1.text.includes(':turn-1') && !a1.text.includes('IGNORE_COMMENTARY'));
+    assert.ok(v1.entries.some((e) => e.kind === 'event' && e.text === 'Checking'));
+    assert.ok(v1.entries.some((e) => e.kind === 'tool' && e.name === 'kynflow.get_context' && e.output === 'Board OK'));
+
+    await hub.send('p_codex', 'codex', { text: 'two', mode: 'auto', model: 'gpt-6.3-astra', effort: 'low' });
+    const v2 = await waitIdle();
+    const a2 = v2.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a2 && a2.kind === 'assistant' && a2.text.includes(':turn-2'));
+
+    await hub.send('p_codex', 'codex', { text: 'three', mode: 'plan', model: 'gpt-6.3-astra', effort: 'low' });
+    const v3 = await waitIdle();
+    const a3 = v3.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a3 && a3.kind === 'assistant' && a3.text.includes(':turn-1'));
+
+    const records = readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { pid: number; argv: string[]; method: string });
+    const starts = records.filter((r) => r.method === 'thread/start');
+    const resumes = records.filter((r) => r.method === 'thread/resume');
+    const turns = records.filter((r) => r.method === 'turn/start');
+    assert.equal(starts.length, 1);
+    assert.equal(resumes.length, 1);
+    assert.equal(turns[0].pid, turns[1].pid);
+    assert.notEqual(turns[1].pid, turns[2].pid);
+    assert.ok(turns[2].argv.some((a) => a.startsWith('mcp_servers.kynflow.enabled_tools=')));
+  } finally {
+    hub.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ExtAgentHub reuses persistent agy acp worker across mode switches and enforces permissions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-agy-acp-'));
+  const logFile = join(dir, 'acp.jsonl');
+  const fakeAgy = join(dir, 'fake-agy');
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const rl = require('readline').createInterface({ input: process.stdin });
+const rec = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, ...entry }) + '\\n');
+let permWaiter = null;
+let promptCount = 0;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method && permWaiter) {
+    const fn = permWaiter; permWaiter = null; fn(msg.result); return;
+  }
+  rec({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-1' } }));
+  } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/prompt') {
+    promptCount++;
+    const toolName = promptCount === 1 ? 'get_context' : 'write_note';
+    const callId = 'c-' + promptCount;
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: callId, name: 'call_mcp_tool', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} }, status: 'in_progress' } } }));
+    permWaiter = (result) => {
+      const choice = result?.outcome?.optionId ?? 'cancelled';
+      rec({ permTool: toolName, choice });
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: callId, name: 'call_mcp_tool', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} }, status: 'completed', rawOutput: choice } } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP:' + process.pid + ':' + choice } } } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+    };
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: 900 + promptCount, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} } }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] } }));
+  }
+});
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    persistent: true,
+    resolveBin: () => fakeAgy,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async () => {
+    for (let i = 0; i < 400; i++) {
+      const v = await hub.view('p_agy', 'agy');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for fake agy acp');
+  };
+
+  try {
+    await hub.send('p_agy', 'agy', { text: 'read', mode: 'auto', model: 'gemini-helium-medium' });
+    const v1 = await waitIdle();
+    assert.equal(v1.cliSessionId, 'acp-sess-1');
+    const a1 = v1.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a1 && a1.kind === 'assistant' && a1.text.endsWith(':allow'));
+    assert.ok(v1.entries.some((e) => e.kind === 'tool' && e.name === 'kynflow.get_context' && e.status === 'done'));
+
+    await hub.send('p_agy', 'agy', { text: 'write', mode: 'plan', model: 'gemini-helium-medium' });
+    const v2 = await waitIdle();
+    const a2 = v2.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a2 && a2.kind === 'assistant' && a2.text.endsWith(':reject'));
+    assert.ok(a1 && a1.kind === 'assistant' && a1.text.split(':')[1] === a2.text.split(':')[1]);
+  } finally {
+    hub.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ExtAgentHub reuses persistent claude stream-json worker across turns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-claude-stream-'));
+  const fakeClaude = join(dir, 'fake-claude');
+  writeFileSync(
+    fakeClaude,
+    `#!/usr/bin/env node
+const rl = require('readline').createInterface({ input: process.stdin });
+let n = 0;
+rl.on('line', () => {
+  n++;
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-live-1' }));
+  console.log(JSON.stringify({ type: 'stream_event', session_id: 'cl-live-1', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'CL:' + process.pid + ':' + n } } }));
+  console.log(JSON.stringify({ type: 'result', session_id: 'cl-live-1', result: 'CL:' + process.pid + ':' + n }));
+});
+`,
+  );
+  chmodSync(fakeClaude, 0o755);
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    persistent: true,
+    resolveBin: () => fakeClaude,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async () => {
+    for (let i = 0; i < 400; i++) {
+      const v = await hub.view('p_cl', 'claude');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for fake claude stream');
+  };
+
+  try {
+    await hub.send('p_cl', 'claude', { text: 'first', mode: 'auto', model: 'sonnet' });
+    const v1 = await waitIdle();
+    const a1 = v1.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a1 && a1.kind === 'assistant' && a1.text.endsWith(':1'));
+
+    await hub.send('p_cl', 'claude', { text: 'second', mode: 'auto', model: 'sonnet' });
+    const v2 = await waitIdle();
+    const a2 = v2.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a2 && a2.kind === 'assistant' && a2.text.endsWith(':2'));
+    assert.equal(a1.text.split(':')[1], a2.text.split(':')[1]);
+  } finally {
+    hub.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
 });
