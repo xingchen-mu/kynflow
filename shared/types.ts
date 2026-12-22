@@ -1113,3 +1113,95 @@ export interface AgentRunTrace {
   };
   feedbackHistory: AgentTraceFeedback[];
 }
+
+export type ExtAgentId = 'agy' | 'codex' | 'claude';
+export type ExtAgentMode = 'auto' | 'acceptEdits' | 'plan' | 'bypass';
+export type ExtAgentEffort = string;
+
+export interface ExtAgentInfo {
+  id: ExtAgentId;
+  name: string;
+  bin: string;
+  installed: boolean;
+  version?: string;
+  mcpConfigured: boolean;
+  /** True when Kynflow can pass its MCP server URL on each invocation without editing user config. */
+  mcpAutoInject: boolean;
+  mcpConnectCommand: string;
+  configPath: string;
+  install: string;
+}
+
+export interface ExtAgentModelOption {
+  id: string;
+  label: string;
+  group?: string;
+  /** Supported reasoning/effort levels for this model, in order. */
+  efforts?: string[];
+  defaultEffort?: string;
+  /** For CLIs where effort picks a specific model variant (e.g. agy). */
+  effortVariants?: Record<string, string>;
+}
+
+export interface ExtAgentModelList {
+  agentId: ExtAgentId;
+  models: ExtAgentModelOption[];
+  source: 'live' | 'cache' | 'builtin';
+  error?: string;
+}
+
+export interface ExtAgentQuotaBucket {
+  id: string;
+  group: string;
+  window: '5h' | 'weekly';
+  /** Remaining fraction from 0 to 1. */
+  remainingFraction: number;
+  resetAt?: number;
+}
+
+export interface ExtAgentQuota {
+  agentId: ExtAgentId;
+  buckets: ExtAgentQuotaBucket[];
+  plan?: string;
+  source: 'live' | 'cache' | 'session' | 'unavailable';
+  updatedAt?: number;
+  note?: string;
+  error?: string;
+}
+
+export type ExtAgentEntry =
+  | { id: string; kind: 'user'; text: string; selection?: string[]; at: number }
+  | { id: string; kind: 'assistant'; text: string; error?: string; at: number }
+  | { id: string; kind: 'tool'; name: string; status: 'running' | 'done' | 'error'; input?: string; output?: string; at: number }
+  | { id: string; kind: 'event'; text: string; at: number };
+
+export interface ExtAgentSessionInfo {
+  id: string;
+  agentId: ExtAgentId;
+  title: string;
+  cliSessionId?: string;
+  createdAt: number;
+  updatedAt: number;
+  running?: boolean;
+}
+
+export interface ExtAgentView {
+  projectId: string;
+  agentId: ExtAgentId;
+  sessionId: string;
+  cliSessionId?: string;
+  entries: ExtAgentEntry[];
+  running: boolean;
+  sessions: ExtAgentSessionInfo[];
+}
+
+export interface ExtAgentEventData {
+  projectId: string;
+  agentId: ExtAgentId;
+  sessionId: string;
+  entry?: ExtAgentEntry;
+  running?: boolean;
+  cliSessionId?: string;
+  reset?: boolean;
+  sessions?: ExtAgentSessionInfo[];
+}

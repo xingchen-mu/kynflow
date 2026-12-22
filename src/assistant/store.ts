@@ -28,7 +28,7 @@ export type AgentSource = 'builtin' | 'extensions';
 
 export const SOURCES: { id: AgentSource; label: string }[] = [
   { id: 'builtin', label: t('内置助手') },
-  { id: 'extensions', label: t('扩展') },
+  { id: 'extensions', label: t('外部智能体') },
 ];
 
 function savedSource(): AgentSource {

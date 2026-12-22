@@ -1,10 +1,11 @@
-import type { AgentEventData, ModelDownloadJob } from '../shared/types.ts';
+import type { AgentEventData, ExtAgentEventData, ModelDownloadJob } from '../shared/types.ts';
 
 export function createEvents() {
   return {
     comfyStatus: createChannel<boolean>(),
     projectEvents: createChannel<{ id: string; updatedAt: number; by: string; deleted?: boolean }>(),
     agentEvents: createChannel<AgentEventData>(),
+    extAgentEvents: createChannel<ExtAgentEventData>(),
     revealEvents: createChannel<{ projectId: string; ids: string[] }>(),
     downloadEvents: createChannel<ModelDownloadJob>(),
   };

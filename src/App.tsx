@@ -12,7 +12,7 @@ import { api, subscribeEvents } from './lib/api';
 import { CLIP_MARKER, copySelection, hasInternalClipboard, pasteInternal } from './canvas/clipboard';
 import { bootstrap, flushSave, onProjectEvent, refreshProject, setupAutosave, syncTasks } from './projects/sync';
 import { applyTask, redo, removeItems, select, setShowLinks, toast, undo, updateItems, useStore, zoomAt } from './store';
-import { AgentDock, onAgentEvent, refreshAgent, toggleAgent } from './assistant/AgentPanel';
+import { AgentDock, onAgentEvent, onExtAgentEvent, refreshAgent, toggleAgent } from './assistant/AgentPanel';
 import { NodeGenerator } from './generation/NodeGenerator';
 import { LeftToolbar } from './canvas/LeftToolbar';
 import { AssetDock, toggleAssets } from './assets/AssetDock';
@@ -192,6 +192,7 @@ export function App() {
       onTask: applyTask,
       onProject: onProjectEvent,
       onAgent: onAgentEvent,
+      onExtAgent: onExtAgentEvent,
       onReveal: (e) => {
         if (e.projectId === useStore.getState().projectId) void revealItems(e.ids);
       },
