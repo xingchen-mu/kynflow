@@ -68,6 +68,10 @@ export interface ExtAgentHubOptions {
 const VALID_MODES = new Set<ExtAgentMode>(['auto', 'acceptEdits', 'plan', 'bypass']);
 const VALID_EFFORT_RE = /^[a-z0-9_-]{1,24}$/i;
 
+export function isTransientAgyStartupError(msg: string): boolean {
+  return /Eligibility check failed.*EOF|invalid model selection.*not recognized as a known model/i.test(msg);
+}
+
 function safeKey(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
@@ -171,6 +175,10 @@ export class ExtAgentHub {
       const now = Date.now();
       const first: StoredSession = { id: randomUUID(), agentId, title: '新对话', entries: [], createdAt: now, updatedAt: now };
       store = { current: first.id, sessions: [first] };
+    } else if (!this.running.has(k)) {
+      for (const s of store.sessions) {
+        s.entries = s.entries.filter((e) => !(e.kind === 'assistant' && !e.text && !e.error));
+      }
     }
     if (!store.sessions.some((s) => s.id === store!.current)) store.current = store.sessions[0].id;
     this.stores.set(k, store);
@@ -326,21 +334,11 @@ export class ExtAgentHub {
       mcpConfigured,
     });
 
-    const proc = spawn(bin, built.args, {
-      cwd: this.cwd,
-      env: cliEnv(),
-      stdio: [built.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    });
-    const runState = { proc, sessionId: session.id, aborted: false };
+    const runState = { proc: null as unknown as ChildProcess, sessionId: session.id, aborted: false };
     this.running.set(k, runState);
 
     this.emit({ projectId, agentId, sessionId: session.id, entry: userEntry, running: true, sessions: this.listInfos(store, projectId, agentId) });
     this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: true });
-
-    if (built.stdin !== undefined && proc.stdin) {
-      proc.stdin.write(built.stdin);
-      proc.stdin.end();
-    }
 
     const toolEntries = new Map<string, Extract<ExtAgentEntry, { kind: 'tool' }>>();
     const toolStarts = new Map<string, number>();
@@ -351,8 +349,15 @@ export class ExtAgentHub {
 
     const upsertEntry = (entry: ExtAgentEntry) => {
       const idx = session.entries.findIndex((e) => e.id === entry.id);
-      if (idx >= 0) session.entries[idx] = entry;
-      else session.entries.push(entry);
+      if (idx >= 0) {
+        session.entries[idx] = entry;
+      } else if (entry.kind === 'tool' || entry.kind === 'event') {
+        const assistantIdx = session.entries.findIndex((e) => e.id === assistantEntry.id);
+        if (assistantIdx >= 0 && !assistantEntry.text) session.entries.splice(assistantIdx, 0, entry);
+        else session.entries.push(entry);
+      } else {
+        session.entries.push(entry);
+      }
       session.updatedAt = Date.now();
       this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
     };
@@ -421,58 +426,114 @@ export class ExtAgentHub {
       }
     };
 
-    proc.stdout?.on('data', (chunk) => {
-      buffer += String(chunk);
-      let nl = buffer.indexOf('\n');
-      while (nl >= 0) {
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        handleLine(line);
-        nl = buffer.indexOf('\n');
-      }
-    });
-    proc.stderr?.on('data', (chunk) => {
-      stderr += String(chunk);
-      if (stderr.length > 4000) stderr = stderr.slice(-4000);
-    });
+    const runAttempt = (attempt: number) => {
+      buffer = '';
+      stderr = '';
+      let settled = false;
+      const proc = spawn(bin, built.args, {
+        cwd: this.cwd,
+        env: cliEnv(),
+        stdio: [built.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
+      runState.proc = proc;
+      this.running.set(k, runState);
 
-    const finalize = async (code: number | null, spawnErr?: Error) => {
-      if (buffer.trim()) {
-        handleLine(buffer);
-        buffer = '';
+      if (built.stdin !== undefined && proc.stdin) {
+        proc.stdin.write(built.stdin);
+        proc.stdin.end();
       }
-      this.running.delete(k);
-      for (const entry of toolEntries.values()) {
-        if (entry.status === 'running') {
-          entry.status = runState.aborted ? 'error' : 'done';
-          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: false });
+
+      proc.stdout?.on('data', (chunk) => {
+        buffer += String(chunk);
+        let nl = buffer.indexOf('\n');
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          handleLine(line);
+          nl = buffer.indexOf('\n');
         }
-      }
-      if (spawnErr) {
-        assistantEntry.error = spawnErr.message;
-      } else if (runState.aborted) {
+      });
+      proc.stderr?.on('data', (chunk) => {
+        stderr += String(chunk);
+        if (stderr.length > 4000) stderr = stderr.slice(-4000);
+      });
+
+      const finalize = async (code: number | null, spawnErr?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (buffer.trim()) {
+          handleLine(buffer);
+          buffer = '';
+        }
+        const rawErr = spawnErr
+          ? spawnErr.message
+          : lastError || (code !== 0 ? stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）` : '');
+
+        if (
+          agentId === 'agy' &&
+          attempt === 0 &&
+          !runState.aborted &&
+          !spawnErr &&
+          !assistantEntry.text &&
+          toolEntries.size === 0 &&
+          rawErr &&
+          isTransientAgyStartupError(rawErr)
+        ) {
+          upsertEntry({ id: randomUUID(), kind: 'event', text: '连接波动，正在自动重试…', at: Date.now() });
+          assistantEntry.error = undefined;
+          lastError = '';
+          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: true });
+          const timer = setTimeout(() => {
+            if (!runState.aborted) runAttempt(1);
+            else void finalizeAborted();
+          }, 1200);
+          timer.unref?.();
+          return;
+        }
+
+        await finishRun(code, spawnErr);
+      };
+
+      const finalizeAborted = async () => {
+        await finishRun(null);
+      };
+
+      const finishRun = async (code: number | null, spawnErr?: Error) => {
+        this.running.delete(k);
+        for (const entry of toolEntries.values()) {
+          if (entry.status === 'running') {
+            entry.status = runState.aborted ? 'error' : 'done';
+            this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: false });
+          }
+        }
+        if (spawnErr) {
+          assistantEntry.error = spawnErr.message;
+        } else if (runState.aborted) {
+          if (!assistantEntry.text && !assistantEntry.error) {
+            upsertEntry({ id: randomUUID(), kind: 'event', text: '已停止', at: Date.now() });
+          }
+        } else if (code !== 0 && !lastError) {
+          const cleanErr = stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）`;
+          assistantEntry.error = cleanErr;
+        }
+        assistantEntry.durationMs = Date.now() - (assistantEntry.startedAt ?? now);
+        // Drop empty placeholder assistant message if stopped cleanly with nothing emitted.
         if (!assistantEntry.text && !assistantEntry.error) {
-          session.entries.push({ id: randomUUID(), kind: 'event', text: '已停止', at: Date.now() });
+          session.entries = session.entries.filter((e) => e.id !== assistantEntry.id);
         }
-      } else if (code !== 0 && !lastError) {
-        const cleanErr = stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）`;
-        assistantEntry.error = cleanErr;
-      }
-      assistantEntry.durationMs = Date.now() - (assistantEntry.startedAt ?? now);
-      // Drop empty placeholder assistant message if stopped cleanly with nothing emitted.
-      if (!assistantEntry.text && !assistantEntry.error) {
-        session.entries = session.entries.filter((e) => e.id !== assistantEntry.id);
-      }
-      session.updatedAt = Date.now();
-      await this.saveStore(projectId, agentId, store).catch(() => {});
-      if (assistantEntry.text || assistantEntry.error) {
-        this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: false, sessions: this.listInfos(store, projectId, agentId) });
-      } else {
-        this.emit({ projectId, agentId, sessionId: session.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
-      }
+        session.updatedAt = Date.now();
+        await this.saveStore(projectId, agentId, store).catch(() => {});
+        if (assistantEntry.text || assistantEntry.error) {
+          this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: false, sessions: this.listInfos(store, projectId, agentId) });
+        } else {
+          this.emit({ projectId, agentId, sessionId: session.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
+        }
+      };
+
+      proc.on('error', (err) => void finalize(1, err));
+      proc.on('close', (code) => void finalize(code));
     };
 
-    proc.on('error', (err) => void finalize(1, err));
-    proc.on('close', (code) => void finalize(code));
+    runAttempt(0);
   }
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -54,11 +54,48 @@ test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
   assert.ok(agy.args.includes('--output-format'));
   assert.ok(agy.args.includes('stream-json'));
   assert.ok(agy.args.includes('--mode') && agy.args.includes('plan'));
+  assert.ok(agy.args.includes('--settings'));
+  const agyPlanSettings = JSON.parse(agy.args[agy.args.indexOf('--settings') + 1]) as { permissions: { allow: string[] } };
+  assert.ok(agyPlanSettings.permissions.allow.includes('mcp(kynflow/get_context)'));
+  assert.ok(!agyPlanSettings.permissions.allow.includes('mcp(kynflow/*)'));
   assert.ok(agy.args.includes('--effort') && agy.args.includes('high'));
   assert.ok(agy.args.includes('--model') && agy.args.includes('gemini-3'));
   assert.ok(agy.args.includes('--conversation') && agy.args.includes('conv-1'));
   assert.equal(agy.args[agy.args.length - 1], '--print=hello board');
   assert.equal(agy.stdin, undefined);
+
+  const agyAuto = buildCliCommand({
+    agentId: 'agy',
+    prompt: 'auto board',
+    mode: 'auto',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  const agyAutoSettings = JSON.parse(agyAuto.args[agyAuto.args.indexOf('--settings') + 1]) as { permissions: { allow: string[] } };
+  assert.deepEqual(agyAutoSettings.permissions.allow, ['mcp(kynflow/*)']);
+
+  const agyAccept = buildCliCommand({
+    agentId: 'agy',
+    prompt: 'edit board',
+    mode: 'acceptEdits',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  const agyAcceptSettings = JSON.parse(agyAccept.args[agyAccept.args.indexOf('--settings') + 1]) as { permissions: { allow: string[] } };
+  assert.deepEqual(agyAcceptSettings.permissions.allow, ['mcp(kynflow/*)']);
+
+  const agyBypass = buildCliCommand({
+    agentId: 'agy',
+    prompt: 'bypass board',
+    mode: 'bypass',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:8787/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(!agyBypass.args.includes('--settings'));
+  assert.ok(agyBypass.args.includes('--dangerously-skip-permissions'));
 
   const codexNew = buildCliCommand({
     agentId: 'codex',
@@ -159,6 +196,216 @@ test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
       { kind: 'error', message: 'quota exceeded' },
     ],
   );
+
+  // Real agy step_update tool_info schema (including call_mcp_tool -> kynflow.get_context).
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'a3',
+          step_index: 2,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'call_mcp_tool',
+          tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'kynflow', ToolName: 'get_context', Arguments: { verbose: true } } },
+        },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'tool_start', id: '2', name: 'kynflow.get_context', input: JSON.stringify({ verbose: true }, null, 2) },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'a3',
+          step_index: 2,
+          state: 'DONE',
+          step_type: 'tool',
+          tool_name: 'call_mcp_tool',
+          duration_seconds: 0.228,
+          tool_info: {
+            name: 'call_mcp_tool',
+            parameters: { ServerName: 'kynflow', ToolName: 'get_context', Arguments: {} },
+            output: 'board info',
+          },
+        },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'tool_end', id: '2', name: 'kynflow.get_context', output: 'board info', durationMs: 228, isError: false },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'a3',
+          step_index: 2,
+          state: 'ERROR',
+          step_type: 'tool',
+          tool_name: 'call_mcp_tool',
+          tool_info: {
+            name: 'call_mcp_tool',
+            parameters: { ServerName: 'kynflow', ToolName: 'get_context', Arguments: {} },
+            error: { type: 'TOOL_ERROR', message: 'permission denied' },
+          },
+        },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'tool_end', id: '2', name: 'kynflow.get_context', output: 'permission denied', isError: true },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'a3', status: 'SUCCESS', response: '', denied_actions: [{ action: 'mcp', display_name: 'McpTool' }] },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a3' },
+      { kind: 'error', message: '工具权限被拒绝（McpTool），可切换到「跳过审批」或检查 CLI 权限配置' },
+    ],
+  );
+
+  // Codex commentary & readable MCP tool result.
+  assert.deepEqual(
+    parseStreamLine(
+      'codex',
+      JSON.stringify({ type: 'item.completed', item: { id: 'm0', type: 'agent_message', phase: 'commentary', text: 'Checking board' } }),
+    ),
+    [{ kind: 'event', text: 'Checking board' }],
+  );
+  assert.deepEqual(
+    parseStreamLine(
+      'codex',
+      JSON.stringify({
+        type: 'item.completed',
+        item: {
+          id: 'mcp1',
+          type: 'mcp_tool_call',
+          server: 'kynflow',
+          tool: 'get_context',
+          arguments: {},
+          result: { content: [{ type: 'text', text: 'Canvas: Demo' }] },
+          status: 'completed',
+        },
+      }),
+    ),
+    [{ kind: 'tool_end', id: 'mcp1', name: 'kynflow.get_context', output: 'Canvas: Demo', isError: false }],
+  );
+
+  // Claude assistant API error message must become error (not duplicate assistant text).
+  assert.deepEqual(
+    parseStreamLine(
+      'claude',
+      JSON.stringify({
+        type: 'assistant',
+        session_id: 'c2',
+        is_api_error_message: true,
+        message: { content: [{ type: 'text', text: 'API Error: 402 Insufficient Balance' }] },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'c2' },
+      { kind: 'error', message: 'API Error: 402 Insufficient Balance' },
+    ],
+  );
+
+  // Diagnostic non-JSON stdout noise must be ignored.
+  assert.deepEqual(parseStreamLine('agy', 'jetski: no output produced — tool denied'), []);
+  assert.deepEqual(parseStreamLine('agy', 'error: Eligibility check failed: EOF'), []);
+  assert.deepEqual(parseStreamLine('claude', '[claude-code:unrecognized_model] {"model":"x"}'), []);
+  assert.deepEqual(parseStreamLine('codex', '2026-12-22T09:15:09.435977Z ERROR codex_models_manager: timed out'), []);
+});
+
+test('ExtAgentHub retries once on transient agy startup error and cleans empty placeholders', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-ext-retry-'));
+  const dataDir = join(dir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const counterFile = join(dir, 'count');
+  const fakeAgy = join(dir, 'fake-agy');
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const count = fs.existsSync(${JSON.stringify(counterFile)}) ? Number(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0;
+fs.writeFileSync(${JSON.stringify(counterFile)}, String(count + 1));
+if (count === 0) {
+  console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'invalid model selection (--model "gemini-helium-medium" --effort ""): model gemini-helium-medium is not recognized as a known model or custom model in settings' } }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-retry-1', step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'RETRY_OK' } }));
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-retry-1', status: 'SUCCESS', response: 'RETRY_OK' } }));
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  // Seed an orphaned empty assistant entry on disk.
+  writeFileSync(
+    join(dataDir, 'proj_clean__agy.json'),
+    JSON.stringify({
+      current: 's1',
+      sessions: [
+        {
+          id: 's1',
+          agentId: 'agy',
+          title: 'old',
+          createdAt: 1,
+          updatedAt: 1,
+          entries: [
+            { id: 'u1', kind: 'user', text: 'hi', at: 1 },
+            { id: 'a_empty', kind: 'assistant', text: '', at: 2 },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const events: ExtAgentEventData[] = [];
+  const hub = new ExtAgentHub((e) => events.push(e), {
+    dataDir,
+    resolveBin: () => fakeAgy,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async (projectId: string) => {
+    for (let i = 0; i < 120; i++) {
+      const v = await hub.view(projectId, 'agy');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error('timed out waiting for fake agy retry');
+  };
+
+  try {
+    const cleaned = await hub.view('proj_clean', 'agy');
+    assert.equal(cleaned.entries.length, 1);
+    assert.equal(cleaned.entries[0].kind, 'user');
+
+    await hub.send('proj_retry', 'agy', { text: 'test retry', mode: 'auto', model: 'gemini-helium-medium' });
+    const done = await waitIdle('proj_retry');
+    assert.equal(Number(readFileSync(counterFile, 'utf8')), 2);
+    assert.equal(done.cliSessionId, 'agy-retry-1');
+    assert.ok(done.entries.some((e) => e.kind === 'event' && e.text.includes('重试')));
+    assert.ok(done.entries.some((e) => e.kind === 'assistant' && e.text === 'RETRY_OK' && !e.error));
+    assert.ok(existsSync(join(dataDir, 'proj_retry__agy.json')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('ExtAgentHub streams output, persists cliSessionId, and resumes turns', async () => {

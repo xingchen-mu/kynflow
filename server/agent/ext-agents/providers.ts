@@ -95,6 +95,18 @@ export interface BuiltCommand {
   stdin?: string;
 }
 
+const AGY_PLAN_MCP_ALLOW = [
+  'mcp(kynflow/get_context)',
+  'mcp(kynflow/read_board)',
+  'mcp(kynflow/list_boards)',
+  'mcp(kynflow/list_workflows)',
+  'mcp(kynflow/read_guide)',
+  'mcp(kynflow/inspect_clips)',
+  'mcp(kynflow/view_images)',
+  'mcp(kynflow/view_video_frames)',
+  'mcp(kynflow/analyze_media)',
+];
+
 function clampEffortForAgy(effort: ExtAgentEffort): string | null {
   if (!effort || effort === 'default') return null;
   if (/^(none|low|medium|high|xhigh|max)$/i.test(effort)) return effort.toLowerCase();
@@ -107,9 +119,9 @@ export function buildCliCommand(opts: CommandOptions): BuiltCommand {
   if (agentId === 'agy') {
     const args = ['--output-format', 'stream-json'];
     if (mode === 'bypass') args.push('--dangerously-skip-permissions');
-    else if (mode === 'plan') args.push('--mode', 'plan');
-    else if (mode === 'acceptEdits') args.push('--mode', 'accept-edits');
-    else args.push('--mode', 'auto');
+    else if (mode === 'plan') args.push('--mode', 'plan', '--settings', JSON.stringify({ permissions: { allow: AGY_PLAN_MCP_ALLOW } }));
+    else if (mode === 'acceptEdits') args.push('--mode', 'accept-edits', '--settings', JSON.stringify({ permissions: { allow: ['mcp(kynflow/*)'] } }));
+    else args.push('--mode', 'auto', '--settings', JSON.stringify({ permissions: { allow: ['mcp(kynflow/*)'] } }));
 
     const trimmedModel = model?.trim() ?? '';
     const modelEncodesEffort = /-(none|low|medium|high|xhigh|max)$/i.test(trimmedModel);
@@ -226,7 +238,11 @@ function parseClaudeLine(obj: Record<string, unknown>): ParsedChunk[] {
           out.push({ kind: 'tool_start', id, name: String(b.name ?? 'tool'), input: compactText(b.input, 400) });
         }
       }
-      if (texts.length) out.push({ kind: 'text_full', text: texts.join('') });
+      if (obj.is_api_error_message) {
+        out.push({ kind: 'error', message: texts.join('') || 'Claude API error' });
+      } else if (texts.length) {
+        out.push({ kind: 'text_full', text: texts.join('') });
+      }
     }
     return out;
   }
@@ -275,7 +291,8 @@ function parseCodexLine(obj: Record<string, unknown>): ParsedChunk[] {
     const itemType = String(item.type ?? '');
     const id = String(item.id ?? itemType);
     if (itemType === 'agent_message' && typeof item.text === 'string') {
-      out.push({ kind: 'text_full', text: item.text });
+      if (item.phase === 'commentary') out.push({ kind: 'event', text: item.text });
+      else out.push({ kind: 'text_full', text: item.text });
       return out;
     }
     if (itemType === 'reasoning') return out;
@@ -299,7 +316,13 @@ function parseCodexLine(obj: Record<string, unknown>): ParsedChunk[] {
       if (type === 'item.started' || type === 'item.updated') {
         out.push({ kind: 'tool_start', id, name, input });
       } else {
-        const output = itemType === 'command_execution' ? compactText(item.aggregated_output, 500) : compactText(item.result ?? item.error ?? '', 500);
+        const mcpText = itemType === 'mcp_tool_call' ? extractTextBlocks(asObj(item.result)?.content) : '';
+        const output =
+          itemType === 'command_execution'
+            ? compactText(item.aggregated_output, 500)
+            : mcpText
+              ? compactText(mcpText, 500)
+              : compactText(item.result ?? item.error ?? '', 500);
         const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
         const failed = item.status === 'failed' || (exitCode !== undefined && exitCode !== 0) || Boolean(item.error);
         out.push({ kind: 'tool_end', id, name, output, isError: failed, ...(exitCode !== undefined ? { exitCode } : {}) });
@@ -350,10 +373,25 @@ function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
       return out;
     }
     // Tool execution / sub-step events.
+    const toolInfo = asObj(stepUpdate.tool_info);
+    const params = asObj(toolInfo?.parameters);
+    const rawToolName = String(stepUpdate.tool_name ?? toolInfo?.name ?? stepUpdate.name ?? stepType);
+    const isMcpCall = rawToolName === 'call_mcp_tool' && typeof params?.ToolName === 'string';
     const toolId = String(stepUpdate.tool_call_id ?? stepUpdate.id ?? stepUpdate.step_index ?? stepType);
-    const toolName = String(stepUpdate.tool_name ?? stepUpdate.name ?? stepType);
-    const toolInput = compactText(stepUpdate.input ?? stepUpdate.arguments ?? stepUpdate.args ?? stepUpdate.tool_input, 400);
-    const toolOutput = compactText(stepUpdate.output ?? stepUpdate.result ?? stepUpdate.tool_output ?? stepUpdate.error, 500);
+    const toolName = isMcpCall ? `${params?.ServerName ? `${String(params.ServerName)}.` : ''}${String(params!.ToolName)}` : rawToolName;
+    const rawInput = isMcpCall
+      ? params?.Arguments
+      : (toolInfo?.parameters ?? stepUpdate.input ?? stepUpdate.arguments ?? stepUpdate.args ?? stepUpdate.tool_input);
+    const rawOutput =
+      asObj(toolInfo?.error)?.message ??
+      toolInfo?.output ??
+      toolInfo?.result ??
+      stepUpdate.output ??
+      stepUpdate.result ??
+      stepUpdate.tool_output ??
+      stepUpdate.error;
+    const toolInput = compactText(rawInput, 400);
+    const toolOutput = compactText(rawOutput, 500);
     const exitCode = typeof stepUpdate.exit_code === 'number' ? stepUpdate.exit_code : undefined;
     const durationMs = typeof stepUpdate.duration_seconds === 'number' ? Math.round(stepUpdate.duration_seconds * 1000) : undefined;
     if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
@@ -364,7 +402,7 @@ function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
         ...(toolOutput ? { output: toolOutput } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
-        isError: state === 'ERROR' || state === 'FAILED' || (exitCode !== undefined && exitCode !== 0) || Boolean(stepUpdate.error),
+        isError: state === 'ERROR' || state === 'FAILED' || (exitCode !== undefined && exitCode !== 0) || Boolean(stepUpdate.error || toolInfo?.error),
       });
     } else if (state === 'ACTIVE' || state === 'RUNNING' || state === 'PENDING') {
       out.push({ kind: 'tool_start', id: toolId, name: toolName, ...(toolInput ? { input: toolInput } : {}) });
@@ -403,14 +441,22 @@ function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
   if (type === 'result') {
     const status = String(resultObj?.status ?? obj.status ?? '').toUpperCase();
     const isErr = Boolean(obj.is_error || resultObj?.is_error || status === 'ERROR' || status === 'FAILED' || resultObj?.error);
+    const response =
+      typeof resultObj?.response === 'string' && resultObj.response
+        ? resultObj.response
+        : typeof obj.result === 'string' && obj.result
+          ? obj.result
+          : typeof obj.response === 'string' && obj.response
+            ? obj.response
+            : '';
+    const denied = Array.isArray(resultObj?.denied_actions) ? resultObj.denied_actions : [];
     if (isErr) {
-      out.push({ kind: 'error', message: compactText(resultObj?.error ?? obj.error ?? resultObj?.response ?? obj.result ?? 'agy failed', 500) });
-    } else if (typeof resultObj?.response === 'string' && resultObj.response) {
-      out.push({ kind: 'text_full', text: resultObj.response });
-    } else if (typeof obj.result === 'string' && obj.result) {
-      out.push({ kind: 'text_full', text: obj.result });
-    } else if (typeof obj.response === 'string' && obj.response) {
-      out.push({ kind: 'text_full', text: obj.response });
+      out.push({ kind: 'error', message: compactText(resultObj?.error ?? obj.error ?? response ?? 'agy failed', 500) });
+    } else if (response) {
+      out.push({ kind: 'text_full', text: response });
+    } else if (denied.length > 0) {
+      const names = denied.map((d) => String(asObj(d)?.display_name ?? asObj(d)?.action ?? 'tool')).join(', ');
+      out.push({ kind: 'error', message: `工具权限被拒绝（${names}），可切换到「跳过审批」或检查 CLI 权限配置` });
     }
     return out;
   }
@@ -433,6 +479,7 @@ export function parseStreamLine(agentId: ExtAgentId, rawLine: string): ParsedChu
   try {
     parsed = JSON.parse(line);
   } catch {
+    if (/^(jetski:|error:|\[claude-code:|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/i.test(line)) return [];
     return [{ kind: 'text_delta', text: `${rawLine}\n` }];
   }
   const obj = asObj(parsed);

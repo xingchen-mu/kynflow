@@ -337,7 +337,20 @@ export function onExtAgentEvent(e: ExtAgentEventData) {
   if (e.cliSessionId !== undefined) patch.cliSessionId = e.cliSessionId;
   if (e.entry) {
     const i = s.entries.findIndex((x) => x.id === e.entry!.id);
-    patch.entries = i >= 0 ? s.entries.map((x, j) => (j === i ? e.entry! : x)) : [...s.entries, e.entry!];
+    if (i >= 0) {
+      patch.entries = s.entries.map((x, j) => (j === i ? e.entry! : x));
+    } else if (
+      (e.entry.kind === 'tool' || e.entry.kind === 'event') &&
+      s.entries.length > 0 &&
+      s.entries[s.entries.length - 1].kind === 'assistant'
+    ) {
+      patch.entries = [...s.entries.slice(0, -1), e.entry, s.entries[s.entries.length - 1]];
+    } else {
+      patch.entries = [...s.entries, e.entry];
+    }
   }
   useExtAgent.setState(patch);
+  if (e.running === false && s.running === true && e.agentId === 'codex') {
+    void loadExtQuota(e.agentId, true);
+  }
 }
