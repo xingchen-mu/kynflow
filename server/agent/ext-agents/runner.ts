@@ -305,6 +305,7 @@ export class ExtAgentHub {
       id: randomUUID(),
       kind: 'assistant',
       text: '',
+      startedAt: now,
       at: now + 1,
     };
     session.entries.push(userEntry, assistantEntry);
@@ -342,6 +343,7 @@ export class ExtAgentHub {
     }
 
     const toolEntries = new Map<string, Extract<ExtAgentEntry, { kind: 'tool' }>>();
+    const toolStarts = new Map<string, number>();
     let buffer = '';
     let stderr = '';
     let sawDelta = false;
@@ -373,6 +375,7 @@ export class ExtAgentHub {
             upsertEntry(assistantEntry);
           }
         } else if (chunk.kind === 'tool_start') {
+          if (!toolStarts.has(chunk.id)) toolStarts.set(chunk.id, Date.now());
           const existing = toolEntries.get(chunk.id);
           const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = existing ?? {
             id: `tool-${chunk.id}`,
@@ -393,6 +396,7 @@ export class ExtAgentHub {
           }
           this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: true });
         } else if (chunk.kind === 'tool_end') {
+          const startedAt = toolStarts.get(chunk.id);
           const entry: Extract<ExtAgentEntry, { kind: 'tool' }> = toolEntries.get(chunk.id) ?? {
             id: `tool-${chunk.id}`,
             kind: 'tool',
@@ -402,6 +406,9 @@ export class ExtAgentHub {
           };
           entry.status = chunk.isError ? 'error' : 'done';
           if (chunk.output) entry.output = chunk.output;
+          if (chunk.exitCode !== undefined) entry.exitCode = chunk.exitCode;
+          const dur = chunk.durationMs ?? (startedAt ? Date.now() - startedAt : undefined);
+          if (dur !== undefined) entry.durationMs = dur;
           toolEntries.set(chunk.id, entry);
           upsertEntry(entry);
         } else if (chunk.kind === 'error') {
@@ -451,6 +458,7 @@ export class ExtAgentHub {
         const cleanErr = stderr.trim().split('\n').slice(-6).join('\n') || `进程退出（代码 ${code ?? 'unknown'}）`;
         assistantEntry.error = cleanErr;
       }
+      assistantEntry.durationMs = Date.now() - (assistantEntry.startedAt ?? now);
       // Drop empty placeholder assistant message if stopped cleanly with nothing emitted.
       if (!assistantEntry.text && !assistantEntry.error) {
         session.entries = session.entries.filter((e) => e.id !== assistantEntry.id);

@@ -115,6 +115,13 @@ test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
     parseStreamLine('codex', JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Done!' } })),
     [{ kind: 'text_full', text: 'Done!' }],
   );
+  assert.deepEqual(
+    parseStreamLine(
+      'codex',
+      JSON.stringify({ type: 'item.completed', item: { id: 'cmd1', type: 'command_execution', command: 'ls -la', aggregated_output: 'ok', exit_code: 0 } }),
+    ),
+    [{ kind: 'tool_end', id: 'cmd1', name: 'shell', output: 'ok', isError: false, exitCode: 0 }],
+  );
 
   assert.deepEqual(
     parseStreamLine('agy', JSON.stringify({ type: 'tool_use', conversation_id: 'a1', id: 'u1', name: 'get_context', input: {} })),

@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   Square,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -452,23 +453,78 @@ function ModelPicker({ agentId }: { agentId: ExtAgentId }) {
   );
 }
 
-function ExtToolCard({ entry }: { entry: Extract<ExtAgentEntry, { kind: 'tool' }> }) {
+function formatDuration(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return t('{n} 秒', { n: sec });
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? t('{m} 分 {s} 秒', { m, s }) : t('{n} 分钟', { n: m });
+}
+
+function isCommandTool(name: string): boolean {
+  return /^(shell|bash|run_command|command|terminal|exec)/i.test(name);
+}
+
+function toolPreview(entry: Extract<ExtAgentEntry, { kind: 'tool' }>): string {
+  const raw = entry.input?.trim();
+  if (!raw) return entry.name;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const pick = parsed.CommandLine ?? parsed.command ?? parsed.cmd ?? parsed.path ?? parsed.Path ?? parsed.query ?? parsed.url;
+    if (typeof pick === 'string' && pick.trim()) return pick.replace(/\s+/g, ' ').trim();
+  } catch {
+    /* plain text */
+  }
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
+function LiveElapsed({ startedAt, label }: { startedAt: number; label: 'working' | 'done' }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const text = formatDuration(now - startedAt);
+  return (
+    <div className="ext-elapsed live">
+      <Loader2 className="spin" />
+      <span>{label === 'working' ? t('正在工作 {time}', { time: text }) : t('已工作 {time}', { time: text })}</span>
+    </div>
+  );
+}
+
+function ProcessToolRow({ entry }: { entry: Extract<ExtAgentEntry, { kind: 'tool' }> }) {
   const [open, setOpen] = useState(entry.status === 'error');
   const hasDetail = Boolean(entry.input || entry.output);
+  const cmd = isCommandTool(entry.name);
+  const preview = toolPreview(entry);
+  const statusText =
+    entry.status === 'running'
+      ? t('运行中…')
+      : entry.exitCode !== undefined
+        ? t('退出码 {n}', { n: entry.exitCode })
+        : entry.status === 'error'
+          ? t('失败')
+          : entry.durationMs !== undefined && entry.durationMs >= 1000
+            ? formatDuration(entry.durationMs)
+            : t('完成');
   return (
-    <div className={`agent-tool ${entry.status}`}>
-      <button type="button" className="agent-tool-head" onClick={() => hasDetail && setOpen((v) => !v)}>
-        <span className="agent-tool-icon">
+    <div className={`ext-step ${entry.status}`}>
+      <button type="button" className="ext-step-row" onClick={() => hasDetail && setOpen((v) => !v)} title={preview}>
+        <span className="ext-step-icon">
           {entry.status === 'running' ? (
             <Loader2 className="spin" />
           ) : entry.status === 'error' ? (
             <CircleAlert className="bad" />
+          ) : cmd ? (
+            <Terminal />
           ) : (
             <Wrench />
           )}
         </span>
-        <span className="agent-tool-label">{entry.name}</span>
-        {hasDetail && <ChevronRight className={`agent-tool-caret ${open ? 'open' : ''}`} />}
+        <span className="ext-step-text">{preview}</span>
+        <span className={`ext-step-status ${entry.status}`}>{statusText}</span>
+        {hasDetail && <ChevronRight className={`ext-step-caret ${open ? 'open' : ''}`} />}
       </button>
       {open && hasDetail && (
         <div className="agent-tool-body ext-tool-body">
@@ -480,7 +536,74 @@ function ExtToolCard({ entry }: { entry: Extract<ExtAgentEntry, { kind: 'tool' }
   );
 }
 
-function ExtEntryView({ entry, running, ready }: { entry: ExtAgentEntry; running: boolean; ready: boolean }) {
+function ProcessGroup({
+  tools,
+  active,
+  defaultOpen,
+}: {
+  tools: Extract<ExtAgentEntry, { kind: 'tool' }>[];
+  active: boolean;
+  defaultOpen: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen || active);
+  const hasRunning = tools.some((x) => x.status === 'running');
+  const hasError = tools.some((x) => x.status === 'error');
+  const allCmd = tools.every((x) => isCommandTool(x.name));
+  const last = tools[tools.length - 1];
+  const preview = last ? toolPreview(last) : '';
+  const n = tools.length;
+  const heading = hasRunning
+    ? allCmd
+      ? t('正在运行 {n} 条命令', { n })
+      : t('正在执行 {n} 个步骤', { n })
+    : allCmd
+      ? t('已运行 {n} 条命令', { n })
+      : t('已执行 {n} 个步骤', { n });
+
+  useEffect(() => {
+    if (hasRunning) setOpen(true);
+  }, [hasRunning]);
+
+  return (
+    <div className={`ext-proc ${hasError ? 'error' : hasRunning ? 'running' : 'done'}`}>
+      <button type="button" className="ext-proc-head" onClick={() => setOpen((v) => !v)}>
+        <span className="ext-proc-ico">
+          {hasRunning ? <Loader2 className="spin" /> : allCmd ? <Terminal /> : <Wrench />}
+        </span>
+        <span className="ext-proc-title">{heading}</span>
+        {preview && <span className="ext-proc-preview">{preview}</span>}
+        <ChevronRight className={`ext-step-caret ${open ? 'open' : ''}`} />
+      </button>
+      {open && (
+        <div className="ext-proc-list">
+          {tools.map((tool) => (
+            <ProcessToolRow key={tool.id} entry={tool} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type LogBlock =
+  | { kind: 'entry'; entry: Exclude<ExtAgentEntry, { kind: 'tool' }> }
+  | { kind: 'tools'; id: string; tools: Extract<ExtAgentEntry, { kind: 'tool' }>[] };
+
+function groupLogEntries(entries: ExtAgentEntry[]): LogBlock[] {
+  const blocks: LogBlock[] = [];
+  for (const entry of entries) {
+    if (entry.kind === 'tool') {
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'tools') prev.tools.push(entry);
+      else blocks.push({ kind: 'tools', id: `grp-${entry.id}`, tools: [entry] });
+    } else {
+      blocks.push({ kind: 'entry', entry });
+    }
+  }
+  return blocks;
+}
+
+function ExtEntryView({ entry, running, ready }: { entry: Exclude<ExtAgentEntry, { kind: 'tool' }>; running: boolean; ready: boolean }) {
   if (entry.kind === 'user') {
     return (
       <div className="agent-msg user">
@@ -497,6 +620,9 @@ function ExtEntryView({ entry, running, ready }: { entry: ExtAgentEntry; running
     if (!entry.text && !entry.error) return null;
     return (
       <div className="agent-msg assistant">
+        {entry.durationMs !== undefined && entry.durationMs >= 1000 && !running && (
+          <div className="ext-elapsed done">{t('已工作 {time}', { time: formatDuration(entry.durationMs) })}</div>
+        )}
         {entry.text && <Markdown text={entry.text} className="agent-text" />}
         {entry.error && (
           <div className="agent-error">
@@ -511,7 +637,6 @@ function ExtEntryView({ entry, running, ready }: { entry: ExtAgentEntry; running
       </div>
     );
   }
-  if (entry.kind === 'tool') return <ExtToolCard entry={entry} />;
   return (
     <div className="agent-event">
       <span>{entry.text}</span>
@@ -627,7 +752,8 @@ export function Extensions() {
   const meta = AGENT_META[agentId];
   const installed = Boolean(info?.installed);
   const last = entries[entries.length - 1];
-  const thinking = running && (!last || last.kind !== 'assistant' || !last.text);
+  const activeAssistant = running && last?.kind === 'assistant' ? last : undefined;
+  const blocks = groupLogEntries(entries);
   const canSend = installed && Boolean(projectId) && !running && Boolean(draft.trim());
   const needle = query.trim().toLowerCase();
   const shownSessions = needle ? sessions.filter((s) => s.title.toLowerCase().includes(needle)) : sessions;
@@ -772,12 +898,21 @@ export function Extensions() {
             ))}
           </div>
         ) : (
-          entries.map((e) => <ExtEntryView key={e.id} entry={e} running={running} ready={installed} />)
+          blocks.map((b, idx) =>
+            b.kind === 'tools' ? (
+              <ProcessGroup
+                key={b.id}
+                tools={b.tools}
+                active={running && idx >= blocks.length - 2}
+                defaultOpen={b.tools.some((x) => x.status === 'running' || x.status === 'error')}
+              />
+            ) : (
+              <ExtEntryView key={b.entry.id} entry={b.entry} running={running} ready={installed} />
+            ),
+          )
         )}
-        {thinking && (
-          <div className="agent-thinking">
-            <Loader2 className="spin" /> {t('{name} 正在思考…', { name: meta.label })}
-          </div>
+        {running && (
+          <LiveElapsed startedAt={activeAssistant?.startedAt ?? last?.at ?? Date.now()} label="working" />
         )}
       </div>
 

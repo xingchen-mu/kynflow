@@ -169,7 +169,7 @@ export type ParsedChunk =
   | { kind: 'text_delta'; text: string }
   | { kind: 'text_full'; text: string }
   | { kind: 'tool_start'; id: string; name: string; input?: string }
-  | { kind: 'tool_end'; id: string; name?: string; output?: string; isError?: boolean }
+  | { kind: 'tool_end'; id: string; name?: string; output?: string; isError?: boolean; exitCode?: number; durationMs?: number }
   | { kind: 'error'; message: string }
   | { kind: 'event'; text: string };
 
@@ -300,8 +300,9 @@ function parseCodexLine(obj: Record<string, unknown>): ParsedChunk[] {
         out.push({ kind: 'tool_start', id, name, input });
       } else {
         const output = itemType === 'command_execution' ? compactText(item.aggregated_output, 500) : compactText(item.result ?? item.error ?? '', 500);
-        const failed = item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0) || Boolean(item.error);
-        out.push({ kind: 'tool_end', id, name, output, isError: failed });
+        const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
+        const failed = item.status === 'failed' || (exitCode !== undefined && exitCode !== 0) || Boolean(item.error);
+        out.push({ kind: 'tool_end', id, name, output, isError: failed, ...(exitCode !== undefined ? { exitCode } : {}) });
       }
       return out;
     }
@@ -353,13 +354,17 @@ function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
     const toolName = String(stepUpdate.tool_name ?? stepUpdate.name ?? stepType);
     const toolInput = compactText(stepUpdate.input ?? stepUpdate.arguments ?? stepUpdate.args ?? stepUpdate.tool_input, 400);
     const toolOutput = compactText(stepUpdate.output ?? stepUpdate.result ?? stepUpdate.tool_output ?? stepUpdate.error, 500);
+    const exitCode = typeof stepUpdate.exit_code === 'number' ? stepUpdate.exit_code : undefined;
+    const durationMs = typeof stepUpdate.duration_seconds === 'number' ? Math.round(stepUpdate.duration_seconds * 1000) : undefined;
     if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
       out.push({
         kind: 'tool_end',
         id: toolId,
         name: toolName,
         ...(toolOutput ? { output: toolOutput } : {}),
-        isError: state === 'ERROR' || state === 'FAILED' || Boolean(stepUpdate.error),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        isError: state === 'ERROR' || state === 'FAILED' || (exitCode !== undefined && exitCode !== 0) || Boolean(stepUpdate.error),
       });
     } else if (state === 'ACTIVE' || state === 'RUNNING' || state === 'PENDING') {
       out.push({ kind: 'tool_start', id: toolId, name: toolName, ...(toolInput ? { input: toolInput } : {}) });
