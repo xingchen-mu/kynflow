@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtAgentEffort, ExtAgentId, ExtAgentInfo, ExtAgentMode } from '../../../shared/types.ts';
@@ -88,6 +89,7 @@ export interface CommandOptions {
   model?: string;
   mcpUrl: string;
   mcpConfigured: boolean;
+  disabledCodexMcpServers?: string[];
 }
 
 export interface BuiltCommand {
@@ -95,17 +97,61 @@ export interface BuiltCommand {
   stdin?: string;
 }
 
-const AGY_PLAN_MCP_ALLOW = [
-  'mcp(kynflow/get_context)',
-  'mcp(kynflow/read_board)',
-  'mcp(kynflow/list_boards)',
-  'mcp(kynflow/list_workflows)',
-  'mcp(kynflow/read_guide)',
-  'mcp(kynflow/inspect_clips)',
-  'mcp(kynflow/view_images)',
-  'mcp(kynflow/view_video_frames)',
-  'mcp(kynflow/analyze_media)',
+export const KYNFLOW_READONLY_MCP_TOOLS = [
+  'get_context',
+  'list_boards',
+  'read_board',
+  'read_guide',
+  'view_images',
+  'view_video_frames',
+  'review_items',
+  'inspect_clips',
+  'analyze_media',
+  'list_workflows',
+  'wait_for_items',
 ];
+
+export const KYNFLOW_WRITE_MCP_TOOLS = [
+  'create_board',
+  'record_review',
+  'generate_image',
+  'generate_video',
+  'run_workflow',
+  'batch_generate_images',
+  'batch_generate_videos',
+  'cancel_items',
+  'write_note',
+  'assemble_video',
+  'delete_items',
+  'move_items',
+  'arrange_items',
+  'update_items',
+  'save_snapshot',
+  'capture_frame',
+  'crop_image',
+  'mark_layout',
+];
+
+const AGY_PLAN_MCP_ALLOW = KYNFLOW_READONLY_MCP_TOOLS.map((t) => `mcp(kynflow/${t})`);
+const AGY_PLAN_MCP_DENY = KYNFLOW_WRITE_MCP_TOOLS.map((t) => `mcp(kynflow/${t})`);
+
+export function listOtherCodexMcpServers(configPath = EXT_AGENT_SPECS.codex.configs[0]): string[] {
+  let text = '';
+  try {
+    text = readFileSync(configPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const seen = new Set<string>();
+  const re = /^\s*\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))(?:\.[^\]]+)?\]\s*(?:#.*)?$/;
+  for (const line of text.split(/\r?\n/)) {
+    const m = re.exec(line);
+    if (!m) continue;
+    const name = m[1] ?? m[2];
+    if (name && name !== 'kynflow') seen.add(name);
+  }
+  return [...seen];
+}
 
 function clampEffortForAgy(effort: ExtAgentEffort): string | null {
   if (!effort || effort === 'default') return null;
@@ -114,12 +160,12 @@ function clampEffortForAgy(effort: ExtAgentEffort): string | null {
 }
 
 export function buildCliCommand(opts: CommandOptions): BuiltCommand {
-  const { agentId, prompt, cliSessionId, mode, effort, model, mcpUrl, mcpConfigured } = opts;
+  const { agentId, prompt, cliSessionId, mode, effort, model, mcpUrl, mcpConfigured, disabledCodexMcpServers } = opts;
 
   if (agentId === 'agy') {
     const args = ['--output-format', 'stream-json'];
     if (mode === 'bypass') args.push('--dangerously-skip-permissions');
-    else if (mode === 'plan') args.push('--mode', 'plan', '--settings', JSON.stringify({ permissions: { allow: AGY_PLAN_MCP_ALLOW } }));
+    else if (mode === 'plan') args.push('--mode', 'plan', '--settings', JSON.stringify({ permissions: { allow: AGY_PLAN_MCP_ALLOW, deny: AGY_PLAN_MCP_DENY } }));
     else if (mode === 'acceptEdits') args.push('--mode', 'accept-edits', '--settings', JSON.stringify({ permissions: { allow: ['mcp(kynflow/*)'] } }));
     else args.push('--mode', 'auto', '--settings', JSON.stringify({ permissions: { allow: ['mcp(kynflow/*)'] } }));
 
@@ -137,15 +183,31 @@ export function buildCliCommand(opts: CommandOptions): BuiltCommand {
   if (agentId === 'codex') {
     const isResume = Boolean(cliSessionId);
     const args = isResume ? ['exec', 'resume', '--json', '--skip-git-repo-check'] : ['exec', '--json', '--skip-git-repo-check'];
-    if (!isResume) {
-      if (mode === 'bypass') args.push('--dangerously-bypass-approvals-and-sandbox');
-      else if (mode === 'plan') args.push('-s', 'read-only');
-      else if (mode === 'acceptEdits') args.push('-s', 'workspace-write');
-      else args.push('--approve-for-me');
-    } else if (mode === 'bypass') {
+    if (mode === 'bypass') {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else if (mode === 'plan') {
-      args.push('-c', 'sandbox_mode="read-only"');
+      if (isResume) args.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"');
+      else args.push('-s', 'read-only', '-c', 'approval_policy="never"');
+      args.push('-c', `mcp_servers.kynflow.enabled_tools=${JSON.stringify(KYNFLOW_READONLY_MCP_TOOLS)}`);
+    } else if (mode === 'acceptEdits') {
+      if (isResume) args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
+      else args.push('-s', 'workspace-write', '-c', 'approval_policy="never"');
+    } else {
+      if (isResume) args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approvals_reviewer="auto_review"');
+      else args.push('--approve-for-me');
+    }
+    args.push(
+      '-c', 'features.plugins=false',
+      '-c', 'features.remote_plugin=false',
+      '-c', 'features.apps=false',
+      '-c', 'features.hooks=false',
+      '-c', 'features.shell_snapshot=false',
+      '-c', 'notify=[]',
+    );
+    for (const srv of disabledCodexMcpServers ?? []) {
+      if (!srv || srv === 'kynflow') continue;
+      const key = /^[A-Za-z0-9_-]+$/.test(srv) ? srv : JSON.stringify(srv);
+      args.push('-c', `mcp_servers.${key}.enabled=false`);
     }
     if (effort !== 'default') args.push('-c', `model_reasoning_effort="${effort}"`);
     if (model?.trim()) args.push('-m', model.trim());
@@ -166,10 +228,22 @@ export function buildCliCommand(opts: CommandOptions): BuiltCommand {
     '--mcp-config',
     mcpConfig,
   ];
-  if (mode === 'bypass') args.push('--permission-mode', 'bypassPermissions');
-  else if (mode === 'plan') args.push('--permission-mode', 'plan');
-  else if (mode === 'acceptEdits') args.push('--permission-mode', 'acceptEdits');
-  else args.push('--permission-mode', 'auto');
+  if (mode === 'bypass') {
+    args.push('--permission-mode', 'bypassPermissions');
+  } else if (mode === 'plan') {
+    args.push(
+      '--permission-mode',
+      'plan',
+      '--allowedTools',
+      KYNFLOW_READONLY_MCP_TOOLS.map((t) => `mcp__kynflow__${t}`).join(','),
+      '--disallowedTools',
+      KYNFLOW_WRITE_MCP_TOOLS.map((t) => `mcp__kynflow__${t}`).join(','),
+    );
+  } else if (mode === 'acceptEdits') {
+    args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__kynflow__*');
+  } else {
+    args.push('--permission-mode', 'auto', '--allowedTools', 'mcp__kynflow__*');
+  }
   if (effort !== 'default') args.push('--effort', effort);
   if (model?.trim()) args.push('--model', model.trim());
   if (cliSessionId) args.push('--resume', cliSessionId);
@@ -183,9 +257,10 @@ export type ParsedChunk =
   | { kind: 'tool_start'; id: string; name: string; input?: string }
   | { kind: 'tool_end'; id: string; name?: string; output?: string; isError?: boolean; exitCode?: number; durationMs?: number }
   | { kind: 'error'; message: string }
-  | { kind: 'event'; text: string };
+  | { kind: 'event'; text: string }
+  | { kind: 'turn_done' };
 
-function compactText(value: unknown, limit = 600): string {
+export function compactText(value: unknown, limit = 600): string {
   if (value === undefined || value === null) return '';
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
@@ -195,7 +270,7 @@ function asObj(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function extractTextBlocks(content: unknown): string {
+export function extractTextBlocks(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content
@@ -269,6 +344,7 @@ function parseClaudeLine(obj: Record<string, unknown>): ParsedChunk[] {
     } else if (typeof obj.result === 'string' && obj.result) {
       out.push({ kind: 'text_full', text: obj.result });
     }
+    out.push({ kind: 'turn_done' });
     return out;
   }
 
@@ -330,8 +406,13 @@ function parseCodexLine(obj: Record<string, unknown>): ParsedChunk[] {
       return out;
     }
   }
+  if (type === 'turn.completed') {
+    out.push({ kind: 'turn_done' });
+    return out;
+  }
   if (type === 'turn.failed' || type === 'error') {
     out.push({ kind: 'error', message: compactText(asObj(obj.error)?.message ?? obj.message ?? 'Codex error', 500) });
+    if (type === 'turn.failed') out.push({ kind: 'turn_done' });
   }
   return out;
 }
@@ -454,9 +535,13 @@ function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
       out.push({ kind: 'error', message: compactText(resultObj?.error ?? obj.error ?? response ?? 'agy failed', 500) });
     } else if (response) {
       out.push({ kind: 'text_full', text: response });
+      out.push({ kind: 'turn_done' });
     } else if (denied.length > 0) {
       const names = denied.map((d) => String(asObj(d)?.display_name ?? asObj(d)?.action ?? 'tool')).join(', ');
       out.push({ kind: 'error', message: `工具权限被拒绝（${names}），可切换到「跳过审批」或检查 CLI 权限配置` });
+      out.push({ kind: 'turn_done' });
+    } else {
+      out.push({ kind: 'turn_done' });
     }
     return out;
   }
