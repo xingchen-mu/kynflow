@@ -314,18 +314,58 @@ function parseCodexLine(obj: Record<string, unknown>): ParsedChunk[] {
 
 function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
   const out: ParsedChunk[] = [];
+  const stepUpdate = asObj(obj.step_update);
+  const resultObj = asObj(obj.result);
   const sid =
     typeof obj.conversation_id === 'string'
       ? obj.conversation_id
       : typeof obj.session_id === 'string'
         ? obj.session_id
-        : typeof asObj(obj.conversation)?.id === 'string'
-          ? String(asObj(obj.conversation)?.id)
-          : undefined;
+        : typeof stepUpdate?.conversation_id === 'string'
+          ? stepUpdate.conversation_id
+          : typeof resultObj?.conversation_id === 'string'
+            ? resultObj.conversation_id
+            : typeof asObj(obj.conversation)?.id === 'string'
+              ? String(asObj(obj.conversation)?.id)
+              : undefined;
   if (sid) out.push({ kind: 'session', id: sid });
 
   const type = String(obj.type ?? obj.event ?? '');
   if (type === 'stream_event') return parseClaudeLine(obj);
+
+  // Real agy 1.6+ stream-json format: {"event":"step_update","step_update":{...}}
+  if (type === 'step_update' && stepUpdate) {
+    const stepType = String(stepUpdate.step_type ?? '');
+    const state = String(stepUpdate.state ?? '').toUpperCase();
+    if (stepType === 'agent_response') {
+      if (typeof stepUpdate.text_delta === 'string' && stepUpdate.text_delta) {
+        out.push({ kind: 'text_delta', text: stepUpdate.text_delta });
+      } else if (typeof stepUpdate.text === 'string' && stepUpdate.text) {
+        out.push({ kind: 'text_full', text: stepUpdate.text });
+      }
+      return out;
+    }
+    if (stepType === 'user_input' || stepType === 'system_message' || stepType === 'thinking' || !stepType) {
+      return out;
+    }
+    // Tool execution / sub-step events.
+    const toolId = String(stepUpdate.tool_call_id ?? stepUpdate.id ?? stepUpdate.step_index ?? stepType);
+    const toolName = String(stepUpdate.tool_name ?? stepUpdate.name ?? stepType);
+    const toolInput = compactText(stepUpdate.input ?? stepUpdate.arguments ?? stepUpdate.args ?? stepUpdate.tool_input, 400);
+    const toolOutput = compactText(stepUpdate.output ?? stepUpdate.result ?? stepUpdate.tool_output ?? stepUpdate.error, 500);
+    if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
+      out.push({
+        kind: 'tool_end',
+        id: toolId,
+        name: toolName,
+        ...(toolOutput ? { output: toolOutput } : {}),
+        isError: state === 'ERROR' || state === 'FAILED' || Boolean(stepUpdate.error),
+      });
+    } else if (state === 'ACTIVE' || state === 'RUNNING' || state === 'PENDING') {
+      out.push({ kind: 'tool_start', id: toolId, name: toolName, ...(toolInput ? { input: toolInput } : {}) });
+    }
+    return out;
+  }
 
   if (type === 'text' || type === 'delta' || type === 'content_delta') {
     if (typeof obj.text === 'string') out.push({ kind: 'text_delta', text: obj.text });
@@ -356,8 +396,12 @@ function parseAgyLine(obj: Record<string, unknown>): ParsedChunk[] {
   }
 
   if (type === 'result') {
-    if (obj.is_error || obj.status === 'error') {
-      out.push({ kind: 'error', message: compactText(obj.error ?? obj.result ?? 'agy failed', 500) });
+    const status = String(resultObj?.status ?? obj.status ?? '').toUpperCase();
+    const isErr = Boolean(obj.is_error || resultObj?.is_error || status === 'ERROR' || status === 'FAILED' || resultObj?.error);
+    if (isErr) {
+      out.push({ kind: 'error', message: compactText(resultObj?.error ?? obj.error ?? resultObj?.response ?? obj.result ?? 'agy failed', 500) });
+    } else if (typeof resultObj?.response === 'string' && resultObj.response) {
+      out.push({ kind: 'text_full', text: resultObj.response });
     } else if (typeof obj.result === 'string' && obj.result) {
       out.push({ kind: 'text_full', text: obj.result });
     } else if (typeof obj.response === 'string' && obj.response) {

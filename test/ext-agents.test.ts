@@ -123,6 +123,35 @@ test('parseStreamLine parses claude, codex, and agy JSONL events', () => {
       { kind: 'tool_start', id: 'u1', name: 'get_context', input: '{}' },
     ],
   );
+
+  // Real agy 1.6+ stream-json format (`event: "step_update"` and nested `result.response`).
+  assert.deepEqual(
+    parseStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { conversation_id: 'a2', step_index: 13, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'OK' },
+      }),
+    ),
+    [
+      { kind: 'session', id: 'a2' },
+      { kind: 'text_delta', text: 'OK' },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine('agy', JSON.stringify({ event: 'result', result: { conversation_id: 'a2', status: 'SUCCESS', response: 'OK\n' } })),
+    [
+      { kind: 'session', id: 'a2' },
+      { kind: 'text_full', text: 'OK\n' },
+    ],
+  );
+  assert.deepEqual(
+    parseStreamLine('agy', JSON.stringify({ event: 'result', result: { conversation_id: 'a2', status: 'ERROR', error: 'quota exceeded' } })),
+    [
+      { kind: 'session', id: 'a2' },
+      { kind: 'error', message: 'quota exceeded' },
+    ],
+  );
 });
 
 test('ExtAgentHub streams output, persists cliSessionId, and resumes turns', async () => {
