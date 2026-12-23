@@ -73,9 +73,19 @@ export async function createServices() {
   };
   const agent = new AgentHub(canvasDeps, (e) => agentEvents.emit(e), {}, settings);
   const extAgents = new ExtAgentHub((e) => extAgentEvents.emit(e), {
+    tasks,
     describeBoard: (projectId, selection) => formatBoardContext(canvasDeps, projectId, selection),
   });
-  const mcp = new CanvasMcp(canvasDeps, () => presence, (projectId, ids) => revealEvents.emit({ projectId, ids }), process.env.npm_package_version ?? 'dev');
+  const mcp = new CanvasMcp(
+    canvasDeps,
+    () => presence,
+    (projectId, ids) => revealEvents.emit({ projectId, ids }),
+    process.env.npm_package_version ?? 'dev',
+    {
+      watch: (agentId, projectId, what, items) => extAgents.watchFromMcp(agentId, projectId, what, items),
+      seen: (agentId, projectId, ids) => extAgents.seenFromMcp(agentId, projectId, ids),
+    },
+  );
   await agent.init();
   return {
     settings, comfy, assets, projects, series, workflows, presets, thumbs, tasks, agent, extAgents, mcp, capabilities, models,

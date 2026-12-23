@@ -522,3 +522,27 @@ export async function markBoxes(image: Buffer | string, marks: Mark[]): Promise<
   const png = await sharp(image).composite([{ input: svg }]).png().toBuffer();
   return { png, width, height };
 }
+
+/** Downscales and JPEG-compresses images returned over MCP so agents don't blow their media budget. */
+export async function compressForMcp(
+  dataBase64: string,
+  mimeType: string,
+  maxSide = 1024,
+  quality = 80,
+): Promise<{ data: string; mimeType: string }> {
+  const buf = Buffer.from(dataBase64, 'base64');
+  if (mimeType === 'image/jpeg' && buf.length <= 250 * 1024) return { data: dataBase64, mimeType };
+  try {
+    const out = await sharp(buf)
+      .resize(maxSide, maxSide, { fit: 'inside', withoutEnlargement: true })
+      .flatten({ background: '#141518' })
+      .jpeg({ quality, mozjpeg: true })
+      .toBuffer();
+    if (out.length < buf.length || mimeType !== 'image/jpeg') {
+      return { data: out.toString('base64'), mimeType: 'image/jpeg' };
+    }
+    return { data: dataBase64, mimeType };
+  } catch {
+    return { data: dataBase64, mimeType };
+  }
+}
