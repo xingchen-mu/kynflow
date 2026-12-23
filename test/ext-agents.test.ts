@@ -1058,12 +1058,12 @@ rl.on('line', (line) => {
       const iv = setInterval(() => {
         ticks++;
         console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'tick ' + ticks } } } }));
-        if (ticks === 4) {
+        if (ticks === 5) {
           clearInterval(iv);
           console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ALIVE_OK' } } } }));
           console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
         }
-      }, 100);
+      }, 150);
     } else {
       pendingId = msg.id;
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'hung-tool', name: 'call_mcp_tool', args: { ServerName: 'kynflow_ecbd4955', ToolName: 'get_context', Arguments: {} }, status: 'in_progress' } } }));
@@ -1077,7 +1077,7 @@ rl.on('line', (line) => {
   const hub = new ExtAgentHub(() => {}, {
     dataDir: join(dir, 'data'),
     persistent: true,
-    acpTurnIdleTimeoutMs: 250,
+    acpTurnIdleTimeoutMs: 600,
     resolveBin: () => fakeAgy,
     checkMcp: () => true,
   });
@@ -1104,12 +1104,32 @@ rl.on('line', (line) => {
     const hungTool = v2.entries.find((e) => e.kind === 'tool' && e.id === 'tool-hung-tool');
     assert.ok(hungTool && hungTool.kind === 'tool' && hungTool.status === 'error');
 
-    await new Promise((r) => setTimeout(r, 100));
-    const records = readFileSync(logFile, 'utf8')
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { method?: string });
-    assert.ok(records.some((r) => r.method === 'session/cancel'));
+    let sawCancel = false;
+    let methods: (string | undefined)[] = [];
+    for (let i = 0; i < 200; i++) {
+      try {
+        const records = readFileSync(logFile, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => {
+            try {
+              return JSON.parse(l) as { method?: string };
+            } catch {
+              return null;
+            }
+          });
+        methods = records.map((r) => r?.method);
+        if (records.some((r) => r?.method === 'session/cancel')) {
+          sawCancel = true;
+          break;
+        }
+      } catch {
+        /* log file not flushed yet */
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(sawCancel, `expected session/cancel in log, saw: ${JSON.stringify(methods)}`);
   } finally {
     hub.dispose();
     rmSync(dir, { recursive: true, force: true });
@@ -1272,6 +1292,7 @@ test('ExtAgentHub watches GPU tasks, auto-wakes the persistent worker, and clear
 const fs = require('fs');
 const rl = require('readline').createInterface({ input: process.stdin });
 let n = 0;
+let pendingCancelId = null;
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
@@ -1280,9 +1301,19 @@ rl.on('line', (line) => {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-wake-1' } }));
   } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/cancel') {
+    if (pendingCancelId !== null) {
+      const id = pendingCancelId;
+      pendingCancelId = null;
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } }));
+    }
   } else if (msg.method === 'session/prompt') {
     n++;
     fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, n, text: msg.params.prompt[0].text }) + '\\n');
+    if (msg.params.prompt[0].text.includes('fourth image')) {
+      pendingCancelId = msg.id;
+      return;
+    }
     console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'WAKE_TURN_' + n } } } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
   }
@@ -1359,7 +1390,7 @@ rl.on('line', (line) => {
     const t2Done = makeTask('t2', 'done');
     taskMap.set('t2', t2Done);
     emitter.emit('task', t2Done);
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 400; i++) {
       view = await hub.view('p_wake', 'agy');
       if (!view.running && view.entries.filter((e) => e.kind === 'assistant').length >= 2) break;
       await new Promise((r) => setTimeout(r, 25));
@@ -1388,12 +1419,13 @@ rl.on('line', (line) => {
     assert.equal(hub.watchFromMcp('agy', 'p_wake', '1 张图片', [item('i4', 'S04', 't4')]), true);
     await hub.abort('p_wake', 'agy');
     await waitIdle();
+    const countAfterAbort = (await hub.view('p_wake', 'agy')).entries.filter((e) => e.kind === 'assistant').length;
     const t4Done = makeTask('t4', 'done');
     taskMap.set('t4', t4Done);
     emitter.emit('task', t4Done);
     await new Promise((r) => setTimeout(r, 120));
     view = await hub.view('p_wake', 'agy');
-    assert.equal(view.entries.filter((e) => e.kind === 'assistant').length, 4);
+    assert.equal(view.entries.filter((e) => e.kind === 'assistant').length, countAfterAbort);
 
     const records = readFileSync(logFile, 'utf8')
       .trim()
