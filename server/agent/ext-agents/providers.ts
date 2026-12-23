@@ -160,7 +160,7 @@ function clampEffortForAgy(effort: ExtAgentEffort): string | null {
 }
 
 export function buildCliCommand(opts: CommandOptions): BuiltCommand {
-  const { agentId, prompt, cliSessionId, mode, effort, model, mcpUrl, mcpConfigured, disabledCodexMcpServers } = opts;
+  const { agentId, prompt, cliSessionId, mode, effort, model, mcpUrl, disabledCodexMcpServers } = opts;
 
   if (agentId === 'agy') {
     const args = ['--output-format', 'stream-json'];
@@ -211,7 +211,7 @@ export function buildCliCommand(opts: CommandOptions): BuiltCommand {
     }
     if (effort !== 'default') args.push('-c', `model_reasoning_effort="${effort}"`);
     if (model?.trim()) args.push('-m', model.trim());
-    if (!mcpConfigured) args.push('-c', `mcp_servers.kynflow.url=${JSON.stringify(mcpUrl)}`);
+    if (mcpUrl) args.push('-c', `mcp_servers.kynflow.url=${JSON.stringify(mcpUrl)}`);
     if (isResume && cliSessionId) args.push(cliSessionId);
     args.push('-');
     return { args, stdin: prompt };

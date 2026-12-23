@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type {
+  CanvasItem,
   ExtAgentEffort,
   ExtAgentEntry,
   ExtAgentEventData,
@@ -12,6 +13,7 @@ import type {
   ExtAgentMode,
   ExtAgentSessionInfo,
   ExtAgentView,
+  Task,
 } from '../../../shared/types.ts';
 import { config } from '../../config.ts';
 import { findCliBinary, hasKynflowMcp, MCP_URL } from '../extensions.ts';
@@ -57,12 +59,53 @@ export async function formatBoardContext(deps: CanvasDeps, projectId: string, se
   ].join('\n');
 }
 
+export interface TaskSource {
+  on(event: 'task', fn: (t: Task) => void): unknown;
+  off(event: 'task', fn: (t: Task) => void): unknown;
+  list(ids?: string[]): Task[];
+}
+
+interface ExtTaskWatch {
+  projectId: string;
+  agentId: ExtAgentId;
+  sessionId: string;
+  what: string;
+  mode: ExtAgentMode;
+  effort: ExtAgentEffort;
+  model?: string;
+  items: { id: string; name?: string; taskId: string }[];
+}
+
+interface PendingWake {
+  sessionId: string;
+  prompt: string;
+  eventText: string;
+  mode: ExtAgentMode;
+  effort: ExtAgentEffort;
+  model?: string;
+}
+
+const MAX_AUTO_WAKES = 20;
+
+function withExtQuery(urlStr: string, agentId: ExtAgentId): string {
+  try {
+    const url = new URL(urlStr);
+    url.searchParams.set('ext', agentId);
+    return url.toString();
+  } catch {
+    return urlStr;
+  }
+}
+
 export interface ExtAgentHubOptions {
   dataDir?: string;
   mcpUrl?: string;
   cwd?: string;
   codexConfigPath?: string;
   persistent?: boolean;
+  acpTurnIdleTimeoutMs?: number;
+  tasks?: TaskSource;
+  watchDelayMs?: number;
   resolveBin?: (bin: string) => string | null;
   checkMcp?: (agentId: ExtAgentId) => boolean;
   describeBoard?: (projectId: string, selection: string[]) => Promise<string>;
@@ -113,12 +156,31 @@ export class ExtAgentHub {
   private readonly cwd: string;
   private readonly codexConfigPath: string;
   private readonly persistent: boolean;
+  private readonly tasks?: TaskSource;
+  private readonly watchDelayMs: number;
   private readonly resolveBin: (bin: string) => string | null;
   private readonly checkMcp: (agentId: ExtAgentId) => boolean;
   private readonly describeBoard?: (projectId: string, selection: string[]) => Promise<string>;
   private readonly stores = new Map<string, StoreFile>();
-  private readonly running = new Map<string, { sessionId: string; aborted: boolean; abortFn: () => Promise<void> }>();
-  private readonly pool = new PersistentWorkerPool();
+  private readonly running = new Map<
+    string,
+    {
+      projectId: string;
+      agentId: ExtAgentId;
+      sessionId: string;
+      mode: ExtAgentMode;
+      effort: ExtAgentEffort;
+      model?: string;
+      aborted: boolean;
+      abortFn: () => Promise<void>;
+    }
+  >();
+  private readonly pool: PersistentWorkerPool;
+  private readonly watches: ExtTaskWatch[] = [];
+  private readonly pendingWakes = new Map<string, PendingWake[]>();
+  private readonly autoWakeCounts = new Map<string, number>();
+  private readonly watchTimers = new Set<NodeJS.Timeout>();
+  private readonly onTaskBound = (task: Task) => this.onTask(task);
 
   constructor(
     private readonly emit: (event: ExtAgentEventData) => void,
@@ -129,9 +191,129 @@ export class ExtAgentHub {
     this.cwd = opts.cwd ?? config.appRoot;
     this.codexConfigPath = opts.codexConfigPath ?? EXT_AGENT_SPECS.codex.configs[0];
     this.persistent = opts.persistent ?? !opts.resolveBin;
+    this.tasks = opts.tasks;
+    this.watchDelayMs = opts.watchDelayMs ?? 500;
     this.resolveBin = opts.resolveBin ?? findCliBinary;
     this.checkMcp = opts.checkMcp ?? ((id) => EXT_AGENT_SPECS[id].configs.some(hasKynflowMcp));
     this.describeBoard = opts.describeBoard;
+    this.pool = new PersistentWorkerPool({ acpTurnIdleTimeoutMs: opts.acpTurnIdleTimeoutMs });
+    this.tasks?.on('task', this.onTaskBound);
+  }
+
+  private hostedMcpUrl(agentId: ExtAgentId): string {
+    return this.tasks ? withExtQuery(this.mcpUrl, agentId) : this.mcpUrl;
+  }
+
+  private clearWatchesFor(projectId: string, agentId: ExtAgentId): void {
+    const k = this.key(projectId, agentId);
+    this.pendingWakes.delete(k);
+    for (let i = this.watches.length - 1; i >= 0; i--) {
+      const w = this.watches[i];
+      if (w.projectId === projectId && w.agentId === agentId) this.watches.splice(i, 1);
+    }
+  }
+
+  watchFromMcp(agentId: ExtAgentId, boardProjectId: string, what: string, items: CanvasItem[]): boolean {
+    if (!this.tasks) return false;
+    let run = this.running.get(this.key(boardProjectId, agentId));
+    if (!run) {
+      const activeForAgent = [...this.running.values()].filter((r) => r.agentId === agentId && !r.aborted);
+      if (activeForAgent.length === 1) run = activeForAgent[0];
+    }
+    if (!run || run.aborted) return false;
+    const tracked = items.filter((i) => i.taskId).map((i) => ({ id: i.id, ...(i.name ? { name: i.name } : {}), taskId: i.taskId! }));
+    if (!tracked.length) return false;
+    this.watches.push({
+      projectId: run.projectId,
+      agentId,
+      sessionId: run.sessionId,
+      what,
+      mode: run.mode,
+      effort: run.effort,
+      model: run.model,
+      items: tracked,
+    });
+    return true;
+  }
+
+  seenFromMcp(agentId: ExtAgentId, boardProjectId: string, itemIds: string[]): void {
+    if (!itemIds.length) return;
+    const known = new Set(itemIds);
+    const activeRun = this.running.get(this.key(boardProjectId, agentId));
+    for (let i = this.watches.length - 1; i >= 0; i--) {
+      const w = this.watches[i];
+      if (w.agentId !== agentId) continue;
+      if (w.projectId !== boardProjectId && (!activeRun || w.sessionId !== activeRun.sessionId)) continue;
+      w.items = w.items.filter((item) => !known.has(item.id));
+      if (!w.items.length) this.watches.splice(i, 1);
+    }
+  }
+
+  private onTask(task: Task): void {
+    if (task.status === 'queued' || task.status === 'running') return;
+    const timer = setTimeout(() => {
+      this.watchTimers.delete(timer);
+      this.checkWatches(task.id);
+    }, this.watchDelayMs);
+    timer.unref?.();
+    this.watchTimers.add(timer);
+  }
+
+  private checkWatches(taskId?: string): void {
+    if (!this.tasks) return;
+    for (const w of [...this.watches]) {
+      if (taskId && !w.items.some((i) => i.taskId === taskId)) continue;
+      const list = this.tasks.list(w.items.map((i) => i.taskId));
+      if (list.some((t) => t.status === 'queued' || t.status === 'running')) continue;
+      const idx = this.watches.indexOf(w);
+      if (idx >= 0) this.watches.splice(idx, 1);
+      const byId = new Map(list.map((t) => [t.id, t]));
+      const label = (i: ExtTaskWatch['items'][number]) => `${i.name ? `${i.name} ` : ''}\`${i.id}\``;
+      const ok = w.items.filter((i) => byId.get(i.taskId)?.status === 'done');
+      const bad = w.items.filter((i) => byId.get(i.taskId)?.status !== 'done');
+      const eventText = bad.length
+        ? `${w.what}已全部结束（${ok.length} 完成，${bad.length} 失败或取消），自动继续…`
+        : `${w.what}已全部完成（${ok.length} 完成），自动继续…`;
+      const promptLines = [
+        `[宿主异步通知] ${bad.length ? `${w.what}都结束了：${ok.length} 个完成，${bad.length} 个失败或取消。` : `${w.what}都结束了：${ok.length} 个完成。`}`,
+        ...bad.map((i) => {
+          const task = byId.get(i.taskId);
+          return `- ${label(i)}: ${task ? (task.status === 'cancelled' ? '已取消' : (task.error ?? '失败')) : '任务记录丢失'}`;
+        }),
+        ok.length ? `完成的节点：${ok.map(label).join(', ')}` : '',
+        '接着做下一步（如查看结果、质检或继续生成）；需要用户决定的事就停下来问。',
+      ];
+      void this.triggerWake(w, promptLines.filter(Boolean).join('\n'), eventText);
+    }
+  }
+
+  private async triggerWake(watch: ExtTaskWatch, prompt: string, eventText: string): Promise<void> {
+    if (!this.tasks) return;
+    const store = await this.loadStore(watch.projectId, watch.agentId);
+    if (this.currentSession(store).id !== watch.sessionId) return;
+    const count = this.autoWakeCounts.get(watch.sessionId) ?? 0;
+    if (count >= MAX_AUTO_WAKES) return;
+    const k = this.key(watch.projectId, watch.agentId);
+    if (this.running.has(k)) {
+      const queue = this.pendingWakes.get(k) ?? [];
+      queue.push({
+        sessionId: watch.sessionId,
+        prompt,
+        eventText,
+        mode: watch.mode,
+        effort: watch.effort,
+        model: watch.model,
+      });
+      this.pendingWakes.set(k, queue);
+      return;
+    }
+    this.autoWakeCounts.set(watch.sessionId, count + 1);
+    await this.send(
+      watch.projectId,
+      watch.agentId,
+      { text: prompt, mode: watch.mode, effort: watch.effort, model: watch.model },
+      { autoWake: true, eventText },
+    ).catch((err) => console.error('ext-agent: auto-wake failed', err));
   }
 
   warm(agentId: ExtAgentId): void {
@@ -143,13 +325,18 @@ export class ExtAgentHub {
       bin,
       cwd: this.cwd,
       env: cliEnv(),
-      mcpUrl: this.mcpUrl,
+      mcpUrl: this.hostedMcpUrl(agentId),
       mcpConfigured: this.checkMcp(agentId),
       ...(agentId === 'codex' ? { disabledCodexMcpServers: listOtherCodexMcpServers(this.codexConfigPath) } : {}),
     });
   }
 
   dispose(): void {
+    this.tasks?.off('task', this.onTaskBound);
+    for (const timer of this.watchTimers) clearTimeout(timer);
+    this.watchTimers.clear();
+    this.watches.length = 0;
+    this.pendingWakes.clear();
     for (const run of this.running.values()) {
       run.aborted = true;
       void run.abortFn().catch(() => {});
@@ -249,6 +436,7 @@ export class ExtAgentHub {
   async newSession(projectId: string, agentId: ExtAgentId): Promise<ExtAgentView> {
     const k = this.key(projectId, agentId);
     if (this.running.has(k)) throw new Error('当前对话正在运行，请先停止');
+    this.clearWatchesFor(projectId, agentId);
     const store = await this.loadStore(projectId, agentId);
     const now = Date.now();
     const session: StoredSession = { id: randomUUID(), agentId, title: '新对话', entries: [], createdAt: now, updatedAt: now };
@@ -262,6 +450,7 @@ export class ExtAgentHub {
   async openSession(projectId: string, agentId: ExtAgentId, sessionId: string): Promise<ExtAgentView> {
     const k = this.key(projectId, agentId);
     if (this.running.has(k)) throw new Error('当前对话正在运行，请先停止');
+    this.clearWatchesFor(projectId, agentId);
     const store = await this.loadStore(projectId, agentId);
     const target = store.sessions.find((s) => s.id === sessionId);
     if (!target) throw new Error('对话不存在');
@@ -275,6 +464,7 @@ export class ExtAgentHub {
     const k = this.key(projectId, agentId);
     const run = this.running.get(k);
     if (run && run.sessionId === sessionId) await this.abort(projectId, agentId);
+    this.clearWatchesFor(projectId, agentId);
     const store = await this.loadStore(projectId, agentId);
     store.sessions = store.sessions.filter((s) => s.id !== sessionId);
     if (!store.sessions.length) {
@@ -289,6 +479,7 @@ export class ExtAgentHub {
   }
 
   async abort(projectId: string, agentId: ExtAgentId): Promise<void> {
+    this.clearWatchesFor(projectId, agentId);
     const k = this.key(projectId, agentId);
     const run = this.running.get(k);
     if (!run) return;
@@ -296,7 +487,12 @@ export class ExtAgentHub {
     await run.abortFn();
   }
 
-  async send(projectId: string, agentId: ExtAgentId, input: ExtAgentSendInput): Promise<void> {
+  async send(
+    projectId: string,
+    agentId: ExtAgentId,
+    input: ExtAgentSendInput,
+    internal?: { autoWake?: boolean; eventText?: string },
+  ): Promise<void> {
     const text = input.text.trim();
     if (!text) throw new Error('消息不能为空');
     const k = this.key(projectId, agentId);
@@ -320,15 +516,24 @@ export class ExtAgentHub {
     const store = await this.loadStore(projectId, agentId);
     const session = this.currentSession(store);
     const now = Date.now();
-    if (session.entries.length === 0) session.title = makeTitle(text);
+    const isAutoWake = Boolean(internal?.autoWake);
+    if (!isAutoWake) this.autoWakeCounts.set(session.id, 0);
+    if (!isAutoWake && session.entries.length === 0) session.title = makeTitle(text);
 
-    const userEntry: ExtAgentEntry = {
-      id: randomUUID(),
-      kind: 'user',
-      text,
-      ...(selection.length ? { selection } : {}),
-      at: now,
-    };
+    const leadEntry: ExtAgentEntry = isAutoWake
+      ? {
+          id: randomUUID(),
+          kind: 'event',
+          text: internal?.eventText ?? '后台生成任务已全部完成，自动继续…',
+          at: now,
+        }
+      : {
+          id: randomUUID(),
+          kind: 'user',
+          text,
+          ...(selection.length ? { selection } : {}),
+          at: now,
+        };
     const assistantEntry: ExtAgentEntry = {
       id: randomUUID(),
       kind: 'assistant',
@@ -336,17 +541,23 @@ export class ExtAgentHub {
       startedAt: now,
       at: now + 1,
     };
-    session.entries.push(userEntry, assistantEntry);
+    session.entries.push(leadEntry, assistantEntry);
     session.updatedAt = now;
     await this.saveStore(projectId, agentId, store);
 
-    const boardNote = this.describeBoard ? await this.describeBoard(projectId, selection).catch(() => '') : '';
+    const boardNote = !isAutoWake && this.describeBoard ? await this.describeBoard(projectId, selection).catch(() => '') : '';
     const planNote = '当前处于只读计划模式：仅读取和分析，严禁修改画布或本地文件。';
-    const prompt = boardNote
-      ? `[Kynflow 画布上下文]\n${boardNote}${mode === 'plan' ? `\n${planNote}` : ''}\n\n[用户指令]\n${text}`
-      : mode === 'plan'
-        ? `[模式：只读计划 — 仅读取和分析，严禁修改画布或本地文件]\n\n${text}`
-        : text;
+    const asyncNote = this.tasks && mode !== 'plan' ? '异步生成任务提交后，宿主会在 GPU 完成后自动唤醒你继续，不必长时间停留在 wait_for_items。' : '';
+    const prompt = isAutoWake
+      ? text
+      : boardNote
+        ? `[Kynflow 画布上下文]\n${boardNote}${mode === 'plan' ? `\n${planNote}` : ''}${asyncNote ? `\n${asyncNote}` : ''}\n\n[用户指令]\n${text}`
+        : mode === 'plan'
+          ? `[模式：只读计划 — 仅读取和分析，严禁修改画布或本地文件]\n\n${text}`
+          : asyncNote
+            ? `[Kynflow 提示]\n${asyncNote}\n\n[用户指令]\n${text}`
+            : text;
+    const mcpUrl = this.hostedMcpUrl(agentId);
     const mcpConfigured = this.checkMcp(agentId);
     const disabledCodexMcpServers = agentId === 'codex' ? listOtherCodexMcpServers(this.codexConfigPath) : undefined;
     const built = buildCliCommand({
@@ -356,15 +567,24 @@ export class ExtAgentHub {
       mode,
       effort,
       model: resolvedModel,
-      mcpUrl: this.mcpUrl,
+      mcpUrl,
       mcpConfigured,
       disabledCodexMcpServers,
     });
 
-    const runState = { sessionId: session.id, aborted: false, abortFn: async () => {} };
+    const runState = {
+      projectId,
+      agentId,
+      sessionId: session.id,
+      mode,
+      effort,
+      model: resolvedModel,
+      aborted: false,
+      abortFn: async () => {},
+    };
     this.running.set(k, runState);
 
-    this.emit({ projectId, agentId, sessionId: session.id, entry: userEntry, running: true, sessions: this.listInfos(store, projectId, agentId) });
+    this.emit({ projectId, agentId, sessionId: session.id, entry: leadEntry, running: true, sessions: this.listInfos(store, projectId, agentId) });
     this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: true });
 
     const toolEntries = new Map<string, Extract<ExtAgentEntry, { kind: 'tool' }>>();
@@ -460,7 +680,7 @@ export class ExtAgentHub {
       this.running.delete(k);
       for (const entry of toolEntries.values()) {
         if (entry.status === 'running') {
-          entry.status = runState.aborted ? 'error' : 'done';
+          entry.status = runState.aborted || Boolean(spawnErr) || (code !== null && code !== 0) ? 'error' : 'done';
           this.emit({ projectId, agentId, sessionId: session.id, entry: { ...entry }, running: false });
         }
       }
@@ -485,6 +705,25 @@ export class ExtAgentHub {
         this.emit({ projectId, agentId, sessionId: session.id, entry: { ...assistantEntry }, running: false, sessions: this.listInfos(store, projectId, agentId) });
       } else {
         this.emit({ projectId, agentId, sessionId: session.id, running: false, reset: true, sessions: this.listInfos(store, projectId, agentId) });
+      }
+      if (!runState.aborted) {
+        const queue = this.pendingWakes.get(k);
+        const next = queue?.shift();
+        if (queue && !queue.length) this.pendingWakes.delete(k);
+        if (next && this.currentSession(store).id === next.sessionId) {
+          const count = this.autoWakeCounts.get(next.sessionId) ?? 0;
+          if (count < MAX_AUTO_WAKES) {
+            this.autoWakeCounts.set(next.sessionId, count + 1);
+            queueMicrotask(() => {
+              void this.send(
+                projectId,
+                agentId,
+                { text: next.prompt, mode: next.mode, effort: next.effort, model: next.model },
+                { autoWake: true, eventText: next.eventText },
+              ).catch((err) => console.error('ext-agent: queued auto-wake failed', err));
+            });
+          }
+        }
       }
     };
 
@@ -649,7 +888,7 @@ export class ExtAgentHub {
               mode,
               effort,
               model: resolvedModel,
-              mcpUrl: this.mcpUrl,
+              mcpUrl,
               mcpConfigured,
               cwd: this.cwd,
               bin,

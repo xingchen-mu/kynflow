@@ -4,7 +4,14 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { type CallToolResult, CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { type CanvasDeps, ResultWriter, describeItem, readBoard } from '../agent/board.ts';
 import { speedNote } from '../agent/estimate.ts';
+import { compressForMcp } from '../agent/media.ts';
 import { type CanvasTool, canvasTools } from '../agent/tools.ts';
+import type { CanvasItem, ExtAgentId } from '../../shared/types.ts';
+
+export interface McpWatchBridge {
+  watch(agentId: ExtAgentId, projectId: string, what: string, items: CanvasItem[]): boolean;
+  seen(agentId: ExtAgentId, projectId: string, itemIds: string[]): void;
+}
 
 /** What the open page last reported: its board, the selection and the board point at the center of its view. */
 export interface Presence {
@@ -16,8 +23,9 @@ export interface Presence {
 
 /** Tools whose results are new board items, which the page then brings into view. */
 const CREATES = new Set(['generate_image', 'generate_video', 'batch_generate_images', 'batch_generate_videos', 'run_workflow', 'write_note', 'assemble_video', 'capture_frame', 'crop_image', 'mark_layout']);
-/** Codex gives a tool call 60 s by default: wait a bit less unless asked for longer. */
+/** Codex gives a tool call 60 s and agy gives 180 s by default: keep each MCP wait below both limits. */
 const WAIT_DEFAULT = 50;
+const WAIT_MAX = 50;
 /** A page that reported this recently still counts as what the user is looking at. */
 const PRESENCE_TTL = 6 * 3600_000;
 
@@ -32,6 +40,20 @@ const INSTRUCTIONS = `Kynflow is an infinite canvas on the user's own ComfyUI. B
 - If the user switched on commercial-only mode, tools refuse research-only and non-commercial models and say what to use instead; list_workflows marks each template's license.
 - Tool descriptions are in Chinese, the language of the app; reply in the user's language.`;
 
+const HOSTED_INSTRUCTIONS = INSTRUCTIONS.replace(
+  '- Generation is asynchronous: generate_* / batch_* / run_workflow return new item ids at once; use wait_for_items to get results (each wait is capped, call again if it times out).',
+  '- Generation is asynchronous: generate_* / batch_* / run_workflow return new item ids at once. The host automatically watches submitted GPU tasks and will wake you in the next turn once they finish — after submitting, briefly report what was queued and end your turn instead of blocking in wait_for_items.',
+);
+
+function parseExtAgentId(urlStr: string): ExtAgentId | undefined {
+  try {
+    const v = new URL(urlStr).searchParams.get('ext');
+    return v === 'agy' || v === 'codex' || v === 'claude' ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const BOARD_ID = { type: 'string', description: '画布 id；不传就用用户在页面上正在看的画布（见 get_context）' };
 
 /** Lets clients run read-only tools without asking (e.g. Codex's `default_tools_approval_mode = "writes"`). */
@@ -44,6 +66,24 @@ function withBoard(schema: Record<string, unknown>) {
   return { ...schema, properties: { board_id: BOARD_ID, ...properties } };
 }
 
+function mcpSchema(tool: CanvasTool) {
+  const schema = withBoard(tool.parameters);
+  if (tool.name !== 'wait_for_items') return schema;
+  const properties = (schema.properties ?? {}) as Record<string, unknown>;
+  return {
+    ...schema,
+    properties: {
+      ...properties,
+      timeout_seconds: {
+        type: 'integer',
+        minimum: 10,
+        maximum: WAIT_MAX,
+        description: `最多等多久（秒），MCP 单次上限 ${WAIT_MAX} 秒；超时会返回当前进度，可再次调用`,
+      },
+    },
+  };
+}
+
 /** Exposes the canvas tools to outside agents (Claude Code, Codex…) over MCP Streamable HTTP. */
 export class CanvasMcp {
   private readonly tools: CanvasTool[];
@@ -54,6 +94,7 @@ export class CanvasMcp {
     /** Asks open pages to bring new items into view. */
     private readonly reveal: (projectId: string, ids: string[]) => void,
     private readonly version: string,
+    private readonly extWatch?: McpWatchBridge,
   ) {
     this.tools = canvasTools(deps, new ResultWriter(deps), 'mcp');
   }
@@ -66,7 +107,11 @@ export class CanvasMcp {
         { status: 405, headers: { Allow: 'POST', 'Content-Type': 'application/json' } },
       );
     }
-    const server = new Server({ name: 'kynflow', version: this.version }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
+    const extAgentId = parseExtAgentId(req.url);
+    const server = new Server(
+      { name: 'kynflow', version: this.version },
+      { capabilities: { tools: {} }, instructions: extAgentId && this.extWatch ? HOSTED_INSTRUCTIONS : INSTRUCTIONS },
+    );
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [
         ...this.own().map(({ name, title, description, inputSchema, readOnly }) => ({ name, title, description, inputSchema, annotations: hints(readOnly) })),
@@ -74,12 +119,12 @@ export class CanvasMcp {
           name: t.name,
           title: t.label,
           description: t.description,
-          inputSchema: withBoard(t.parameters),
+          inputSchema: mcpSchema(t),
           annotations: hints(t.readOnly, t.destructive),
         })),
       ],
     }));
-    server.setRequestHandler(CallToolRequestSchema, async (r, extra) => this.call(r.params.name, (r.params.arguments ?? {}) as Record<string, unknown>, extra.signal));
+    server.setRequestHandler(CallToolRequestSchema, async (r, extra) => this.call(r.params.name, (r.params.arguments ?? {}) as Record<string, unknown>, extra.signal, extAgentId));
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     try {
@@ -150,7 +195,7 @@ export class CanvasMcp {
     ];
   }
 
-  private async call(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> {
+  private async call(name: string, args: Record<string, unknown>, signal: AbortSignal, extAgentId?: ExtAgentId): Promise<CallToolResult> {
     try {
       const own = this.own().find((t) => t.name === name);
       if (own) return { content: [{ type: 'text', text: await own.run(args) }] };
@@ -161,11 +206,34 @@ export class CanvasMcp {
       const { board_id: boardId, ...rest } = args;
       const projectId = await this.board(typeof boardId === 'string' ? boardId : undefined);
       const p = this.presence();
-      const input = name === 'wait_for_items' && rest.timeout_seconds === undefined ? { ...rest, timeout_seconds: WAIT_DEFAULT } : rest;
-      const out = await tool.run(input, { projectId, view: p?.projectId === projectId ? p.view : undefined, signal });
+      const rawWait = Number(rest.timeout_seconds);
+      const clampedWait = Number.isFinite(rawWait) ? Math.min(WAIT_MAX, Math.max(10, Math.round(rawWait))) : WAIT_DEFAULT;
+      const input = name === 'wait_for_items' ? { ...rest, timeout_seconds: clampedWait } : rest;
+      const watchBridge = extAgentId && this.extWatch ? this.extWatch : undefined;
+      const notify = watchBridge ? (what: string, items: CanvasItem[]) => { watchBridge.watch(extAgentId!, projectId, what, items); } : undefined;
+      const seen = watchBridge ? (ids: string[]) => { watchBridge.seen(extAgentId!, projectId, ids); } : undefined;
+      const out = await tool.run(input, {
+        projectId,
+        view: p?.projectId === projectId ? p.view : undefined,
+        signal,
+        ...(notify ? { notify, seen } : {}),
+      });
       if (out.items?.length && CREATES.has(name)) this.reveal(projectId, out.items);
+      let text = out.text;
+      if (watchBridge && out.items?.length && (name === 'generate_image' || name === 'generate_video' || name === 'run_workflow')) {
+        const board = await readBoard(this.deps, projectId);
+        const created = board.items.filter((i) => out.items!.includes(i.id) && i.taskId);
+        const what = name === 'generate_video' ? `${created.length} 段视频` : `${created.length} 个生成任务`;
+        if (created.length && watchBridge.watch(extAgentId!, projectId, what, created)) {
+          text += '\n全部结束时宿主会自动发通知唤醒你继续，不必停留在 wait_for_items。';
+        }
+      }
+      const maxSide = name === 'review_items' || name === 'view_video_frames' ? 1600 : 1024;
+      const images = out.images?.length
+        ? await Promise.all(out.images.map((img) => compressForMcp(img.data, img.mimeType, maxSide, 80)))
+        : [];
       return {
-        content: [{ type: 'text', text: out.text }, ...(out.images ?? []).map((img) => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType }))],
+        content: [{ type: 'text', text }, ...images.map((img) => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType }))],
       };
     } catch (err) {
       return { content: [{ type: 'text', text: (err as Error).message }], isError: true };

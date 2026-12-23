@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { ExtAgentEventData } from '../shared/types.ts';
+import sharp from 'sharp';
+import type { CanvasItem, ExtAgentEventData, Task } from '../shared/types.ts';
 import { hasKynflowMcp } from '../server/agent/extensions.ts';
+import { compressForMcp } from '../server/agent/media.ts';
 import { parseAgyModels, readCodexModels } from '../server/agent/ext-agents/models.ts';
 import { parseAgyQuota, readCodexQuota } from '../server/agent/ext-agents/quota.ts';
 import {
@@ -14,7 +17,7 @@ import {
   parseStreamLine,
 } from '../server/agent/ext-agents/providers.ts';
 import { ExtAgentHub } from '../server/agent/ext-agents/runner.ts';
-import { evaluateAgyPermission } from '../server/agent/ext-agents/workers.ts';
+import { evaluateAgyPermission, isKynflowMcpServer } from '../server/agent/ext-agents/workers.ts';
 
 test('hasKynflowMcp ignores project paths and matches real MCP entries', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kynflow-mcp-check-'));
@@ -206,6 +209,16 @@ test('buildCliCommand builds exact flags for agy, codex, and claude', () => {
   assert.ok(codexPlanNew.args.includes('approval_policy="never"'));
   const planToolsNew = codexPlanNew.args.find((a) => a.startsWith('mcp_servers.kynflow.enabled_tools=')) ?? '';
   assert.ok(planToolsNew.includes('"get_context"') && !planToolsNew.includes('"write_note"'));
+
+  const codexConfiguredOverride = buildCliCommand({
+    agentId: 'codex',
+    prompt: 'desktop port',
+    mode: 'auto',
+    effort: 'default',
+    mcpUrl: 'http://127.0.0.1:60214/mcp',
+    mcpConfigured: true,
+  });
+  assert.ok(codexConfiguredOverride.args.includes('mcp_servers.kynflow.url="http://127.0.0.1:60214/mcp"'));
 
   const codexResume = buildCliCommand({
     agentId: 'codex',
@@ -825,6 +838,17 @@ test('evaluateAgyPermission enforces all four modes for Kynflow MCP and local to
   assert.equal(outcomeOf('auto', mcpCall('write_note')), 'allow');
   assert.equal(outcomeOf('auto', localCall('run_command', 'execute')), 'allow');
   assert.equal(outcomeOf('auto', localCall('rm', 'delete')), 'reject');
+
+  assert.equal(isKynflowMcpServer('kynflow'), true);
+  assert.equal(isKynflowMcpServer('kynflow_ecbd4955'), true);
+  assert.equal(isKynflowMcpServer('other_1234'), false);
+  const hashedMcpCall = (toolName: string) => ({
+    toolCall: { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'kynflow_ecbd4955', ToolName: toolName, Arguments: {} } },
+    options: opts,
+  });
+  assert.equal(outcomeOf('plan', hashedMcpCall('get_context')), 'allow');
+  assert.equal(outcomeOf('plan', hashedMcpCall('write_note')), 'reject');
+  assert.equal(outcomeOf('acceptEdits', hashedMcpCall('write_note')), 'allow');
 });
 
 test('ExtAgentHub reuses persistent codex app-server across turns and restarts for plan mode', async () => {
@@ -948,16 +972,17 @@ rl.on('line', (line) => {
   } else if (msg.method === 'session/prompt') {
     promptCount++;
     const toolName = promptCount === 1 ? 'get_context' : 'write_note';
+    const serverName = promptCount === 1 ? 'kynflow_ecbd4955' : 'kynflow';
     const callId = 'c-' + promptCount;
-    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: callId, name: 'call_mcp_tool', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} }, status: 'in_progress' } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: callId, name: 'call_mcp_tool', args: { ServerName: serverName, ToolName: toolName, Arguments: {} }, status: 'in_progress' } } }));
     permWaiter = (result) => {
       const choice = result?.outcome?.optionId ?? 'cancelled';
       rec({ permTool: toolName, choice });
-      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: callId, name: 'call_mcp_tool', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} }, status: 'completed', rawOutput: choice } } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: callId, name: 'call_mcp_tool', args: { ServerName: serverName, ToolName: toolName, Arguments: {} }, status: 'completed', rawOutput: choice } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP:' + process.pid + ':' + choice } } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
     };
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: 900 + promptCount, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: 'kynflow', ToolName: toolName, Arguments: {} } }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: 900 + promptCount, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { name: 'call_mcp_tool', kind: 'execute', args: { ServerName: serverName, ToolName: toolName, Arguments: {} } }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] } }));
   }
 });
 `,
@@ -993,6 +1018,168 @@ rl.on('line', (line) => {
     const a2 = v2.entries.filter((e) => e.kind === 'assistant').at(-1);
     assert.ok(a2 && a2.kind === 'assistant' && a2.text.endsWith(':reject'));
     assert.ok(a1 && a1.kind === 'assistant' && a1.text.split(':')[1] === a2.text.split(':')[1]);
+  } finally {
+    hub.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ExtAgentHub resets agy acp inactivity watchdog on updates and cancels on silence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-agy-idle-'));
+  const logFile = join(dir, 'idle.jsonl');
+  const fakeAgy = join(dir, 'fake-agy');
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const rl = require('readline').createInterface({ input: process.stdin });
+const rec = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
+let promptN = 0;
+let pendingId = null;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  rec({ method: msg.method, id: msg.id, params: msg.params });
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-idle-1' } }));
+  } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/cancel') {
+    if (pendingId !== null) {
+      const id = pendingId;
+      pendingId = null;
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } }));
+    }
+  } else if (msg.method === 'session/prompt') {
+    promptN++;
+    if (promptN === 1) {
+      let ticks = 0;
+      const iv = setInterval(() => {
+        ticks++;
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'tick ' + ticks } } } }));
+        if (ticks === 4) {
+          clearInterval(iv);
+          console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ALIVE_OK' } } } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+        }
+      }, 100);
+    } else {
+      pendingId = msg.id;
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'hung-tool', name: 'call_mcp_tool', args: { ServerName: 'kynflow_ecbd4955', ToolName: 'get_context', Arguments: {} }, status: 'in_progress' } } }));
+    }
+  }
+});
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    persistent: true,
+    acpTurnIdleTimeoutMs: 250,
+    resolveBin: () => fakeAgy,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async () => {
+    for (let i = 0; i < 400; i++) {
+      const v = await hub.view('p_idle', 'agy');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for fake agy watchdog');
+  };
+
+  try {
+    await hub.send('p_idle', 'agy', { text: 'stay alive', mode: 'auto', model: 'gemini-helium-medium' });
+    const v1 = await waitIdle();
+    const a1 = v1.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a1 && a1.kind === 'assistant' && a1.text === 'ALIVE_OK' && !a1.error);
+
+    await hub.send('p_idle', 'agy', { text: 'go silent', mode: 'auto', model: 'gemini-helium-medium' });
+    const v2 = await waitIdle();
+    const a2 = v2.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a2 && a2.kind === 'assistant' && a2.error?.includes('长时间无响应'));
+    const hungTool = v2.entries.find((e) => e.kind === 'tool' && e.id === 'tool-hung-tool');
+    assert.ok(hungTool && hungTool.kind === 'tool' && hungTool.status === 'error');
+
+    await new Promise((r) => setTimeout(r, 100));
+    const records = readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method?: string });
+    assert.ok(records.some((r) => r.method === 'session/cancel'));
+  } finally {
+    hub.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ExtAgentHub retries agy acp transient plan-model warning and re-applies set_model', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-agy-model-retry-'));
+  const logFile = join(dir, 'retry.jsonl');
+  const fakeAgy = join(dir, 'fake-agy');
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const rl = require('readline').createInterface({ input: process.stdin });
+const rec = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
+let promptN = 0;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  rec({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-retry-1' } }));
+  } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/prompt') {
+    promptN++;
+    if (promptN === 1) {
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\\n' } } } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+    } else {
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'MODEL_RETRY_OK' } } } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+    }
+  }
+});
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    persistent: true,
+    acpTurnIdleTimeoutMs: 1000,
+    resolveBin: () => fakeAgy,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async () => {
+    for (let i = 0; i < 400; i++) {
+      const v = await hub.view('p_mretry', 'agy');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for fake agy model retry');
+  };
+
+  try {
+    await hub.send('p_mretry', 'agy', { text: 'hello', mode: 'auto', model: 'gemini-helium-medium' });
+    const v = await waitIdle();
+    const a = v.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a && a.kind === 'assistant' && a.text === 'MODEL_RETRY_OK' && !a.error);
+    assert.ok(v.entries.some((e) => e.kind === 'event' && e.text.includes('模型初始化波动')));
+    const records = readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method?: string });
+    assert.equal(records.filter((r) => r.method === 'session/set_model').length, 2);
+    assert.equal(records.filter((r) => r.method === 'session/prompt').length, 2);
   } finally {
     hub.dispose();
     rmSync(dir, { recursive: true, force: true });
@@ -1044,6 +1231,176 @@ rl.on('line', () => {
     const a2 = v2.entries.filter((e) => e.kind === 'assistant').at(-1);
     assert.ok(a2 && a2.kind === 'assistant' && a2.text.endsWith(':2'));
     assert.equal(a1.text.split(':')[1], a2.text.split(':')[1]);
+  } finally {
+    hub.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('compressForMcp downscales large PNGs to smaller JPEGs and passes invalid data through', async () => {
+  const width = 1600;
+  const height = 1200;
+  const raw = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 3;
+      raw[i] = (x * 7 + y * 3) & 255;
+      raw[i + 1] = (x * 13 + y * 17) & 255;
+      raw[i + 2] = (x * 29 + y * 5) & 255;
+    }
+  }
+  const bigPng = await sharp(raw, { raw: { width, height, channels: 3 } }).png().toBuffer();
+  const compressed = await compressForMcp(bigPng.toString('base64'), 'image/png', 1024, 80);
+  const outBuf = Buffer.from(compressed.data, 'base64');
+  assert.equal(compressed.mimeType, 'image/jpeg');
+  assert.ok(outBuf.length < bigPng.length, `expected ${outBuf.length} < ${bigPng.length}`);
+  const meta = await sharp(outBuf).metadata();
+  assert.ok((meta.width ?? 9999) <= 1024 && (meta.height ?? 9999) <= 1024);
+
+  const bad = Buffer.from('not-an-image').toString('base64');
+  const unchanged = await compressForMcp(bad, 'image/png', 1024, 80);
+  assert.deepEqual(unchanged, { data: bad, mimeType: 'image/png' });
+});
+
+test('ExtAgentHub watches GPU tasks, auto-wakes the persistent worker, and clears watches on seen/abort', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kynflow-ext-wake-'));
+  const logFile = join(dir, 'wake.jsonl');
+  const fakeAgy = join(dir, 'fake-agy');
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const rl = require('readline').createInterface({ input: process.stdin });
+let n = 0;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-wake-1' } }));
+  } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/prompt') {
+    n++;
+    fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, n, text: msg.params.prompt[0].text }) + '\\n');
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'WAKE_TURN_' + n } } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+  }
+});
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const emitter = new EventEmitter();
+  const taskMap = new Map<string, Task>();
+  const makeTask = (id: string, status: Task['status']): Task => ({
+    id,
+    status,
+    request: { op: 'image.generate', model: 'qwen', prompt: 'p', aspect: '1:1', quality: '1k', images: [] },
+    progress: status === 'done' ? 1 : 0.2,
+    expected: { kind: 'image', width: 512, height: 512 },
+    results: [],
+    seed: 1,
+    createdAt: Date.now(),
+  });
+  const tasks = {
+    on: (ev: 'task', fn: (t: Task) => void) => emitter.on(ev, fn),
+    off: (ev: 'task', fn: (t: Task) => void) => emitter.off(ev, fn),
+    list: (ids?: string[]) => (ids ? ids.map((id) => taskMap.get(id)).filter((t): t is Task => Boolean(t)) : [...taskMap.values()]),
+  };
+  const item = (id: string, name: string, taskId: string): CanvasItem => ({
+    id,
+    name,
+    taskId,
+    kind: 'image',
+    x: 0,
+    y: 0,
+    w: 200,
+    h: 200,
+    createdAt: Date.now(),
+  });
+
+  const hub = new ExtAgentHub(() => {}, {
+    dataDir: join(dir, 'data'),
+    persistent: true,
+    tasks,
+    watchDelayMs: 30,
+    resolveBin: () => fakeAgy,
+    checkMcp: () => true,
+  });
+
+  const waitIdle = async () => {
+    for (let i = 0; i < 400; i++) {
+      const v = await hub.view('p_wake', 'agy');
+      if (!v.running) return v;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for fake agy wake');
+  };
+
+  try {
+    taskMap.set('t1', makeTask('t1', 'running'));
+    taskMap.set('t2', makeTask('t2', 'running'));
+
+    await hub.send('p_wake', 'agy', { text: 'generate two images', mode: 'auto', model: 'gemini-helium-medium' });
+    const watched = hub.watchFromMcp('agy', 'p_wake', '2 张图片', [item('i1', 'S01', 't1'), item('i2', 'S02', 't2')]);
+    assert.equal(watched, true);
+    await waitIdle();
+
+    // Finishing only t1 must NOT wake the agent yet.
+    const t1Done = makeTask('t1', 'done');
+    taskMap.set('t1', t1Done);
+    emitter.emit('task', t1Done);
+    await new Promise((r) => setTimeout(r, 120));
+    let view = await hub.view('p_wake', 'agy');
+    assert.equal(view.entries.filter((e) => e.kind === 'assistant').length, 1);
+
+    // Finishing t2 wakes the agent on the same persistent PID with an event entry (no extra user bubble).
+    const t2Done = makeTask('t2', 'done');
+    taskMap.set('t2', t2Done);
+    emitter.emit('task', t2Done);
+    for (let i = 0; i < 120; i++) {
+      view = await hub.view('p_wake', 'agy');
+      if (!view.running && view.entries.filter((e) => e.kind === 'assistant').length >= 2) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(view.entries.filter((e) => e.kind === 'user').length, 1);
+    assert.ok(view.entries.some((e) => e.kind === 'event' && e.text.includes('2 张图片已全部完成')));
+    const a2 = view.entries.filter((e) => e.kind === 'assistant').at(-1);
+    assert.ok(a2 && a2.kind === 'assistant' && a2.text === 'WAKE_TURN_2');
+
+    // seenFromMcp cancels a watch before completion.
+    taskMap.set('t3', makeTask('t3', 'running'));
+    await hub.send('p_wake', 'agy', { text: 'third image', mode: 'auto', model: 'gemini-helium-medium' });
+    assert.equal(hub.watchFromMcp('agy', 'p_wake', '1 张图片', [item('i3', 'S03', 't3')]), true);
+    hub.seenFromMcp('agy', 'p_wake', ['i3']);
+    await waitIdle();
+    const t3Done = makeTask('t3', 'done');
+    taskMap.set('t3', t3Done);
+    emitter.emit('task', t3Done);
+    await new Promise((r) => setTimeout(r, 120));
+    view = await hub.view('p_wake', 'agy');
+    assert.equal(view.entries.filter((e) => e.kind === 'assistant').length, 3);
+
+    // abort() clears any pending watch as well.
+    taskMap.set('t4', makeTask('t4', 'running'));
+    await hub.send('p_wake', 'agy', { text: 'fourth image', mode: 'auto', model: 'gemini-helium-medium' });
+    assert.equal(hub.watchFromMcp('agy', 'p_wake', '1 张图片', [item('i4', 'S04', 't4')]), true);
+    await hub.abort('p_wake', 'agy');
+    await waitIdle();
+    const t4Done = makeTask('t4', 'done');
+    taskMap.set('t4', t4Done);
+    emitter.emit('task', t4Done);
+    await new Promise((r) => setTimeout(r, 120));
+    view = await hub.view('p_wake', 'agy');
+    assert.equal(view.entries.filter((e) => e.kind === 'assistant').length, 4);
+
+    const records = readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { pid: number; n: number; text: string });
+    assert.equal(records[0].pid, records[1].pid);
+    assert.match(records[1].text, /\[宿主异步通知\]/);
   } finally {
     hub.dispose();
     rmSync(dir, { recursive: true, force: true });

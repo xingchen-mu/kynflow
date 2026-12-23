@@ -53,9 +53,14 @@ export class WorkerStartupUnsupportedError extends Error {
 }
 
 const TRANSIENT_AGY_RE = /Eligibility check failed.*EOF|invalid model selection.*not recognized as a known model/i;
+const ACP_TRANSIENT_MODEL_CHUNK_RE = /^\s*⚠?\s*failed to construct executor:\s*plan model not specified/i;
 const IDLE_TIMEOUT_MS = 15 * 60_000;
 const HANDSHAKE_TIMEOUT_MS = 20_000;
-const PROMPT_TIMEOUT_MS = 10 * 60_000;
+const ACP_IDLE_TURN_TIMEOUT_MS = 15 * 60_000;
+
+export function isKynflowMcpServer(name: unknown): boolean {
+  return typeof name === 'string' && /^kynflow(?:_[a-f0-9]+)?$/i.test(name);
+}
 
 function asObj(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
@@ -105,7 +110,7 @@ class JsonRpcStdio {
   readonly proc: ChildProcess;
   private readonly rl: Interface;
   private nextId = 1;
-  private readonly pending = new Map<number | string, { res: (v: unknown) => void; rej: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly pending = new Map<number | string, { res: (v: unknown) => void; rej: (e: Error) => void; timer?: NodeJS.Timeout }>();
   private closed = false;
   stderr = '';
 
@@ -145,7 +150,7 @@ class JsonRpcStdio {
         const p = this.pending.get(key);
         if (!p) return;
         this.pending.delete(key);
-        clearTimeout(p.timer);
+        if (p.timer) clearTimeout(p.timer);
         if (msg.error !== undefined) {
           const errObj = asObj(msg.error);
           p.rej(new Error(typeof errObj?.message === 'string' ? errObj.message : compactText(msg.error, 300)));
@@ -173,7 +178,7 @@ class JsonRpcStdio {
       const tail = this.stderr.trim().split('\n').slice(-4).join('\n');
       const finalErr = err ?? new Error(tail || 'Worker process exited');
       for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
+        if (p.timer) clearTimeout(p.timer);
         p.rej(finalErr);
       }
       this.pending.clear();
@@ -194,17 +199,20 @@ class JsonRpcStdio {
     if (this.closed) return Promise.reject(new Error('Worker process is closed'));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (!this.pending.has(id)) return;
-        this.pending.delete(id);
-        reject(new Error(`RPC timeout: ${method}`));
-      }, timeoutMs);
-      timer.unref?.();
+      let timer: NodeJS.Timeout | undefined;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
       this.pending.set(id, { res: resolve as (v: unknown) => void, rej: reject, timer });
       try {
         this.proc.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       } catch (err) {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         this.pending.delete(id);
         reject(err as Error);
       }
@@ -244,7 +252,7 @@ class JsonRpcStdio {
     this.rl.close();
     const err = new Error('Worker disposed');
     for (const [, p] of this.pending) {
-      clearTimeout(p.timer);
+      if (p.timer) clearTimeout(p.timer);
       p.rej(err);
     }
     this.pending.clear();
@@ -341,7 +349,7 @@ class CodexAppServerWorker {
       '-c', 'features.shell_snapshot=false',
       '-c', 'notify=[]',
       ...mcpDisabledArgs(opts.disabledCodexMcpServers),
-      ...(!opts.mcpConfigured ? ['-c', `mcp_servers.kynflow.url=${JSON.stringify(opts.mcpUrl)}`] : []),
+      ...(opts.mcpUrl ? ['-c', `mcp_servers.kynflow.url=${JSON.stringify(opts.mcpUrl)}`] : []),
       ...(isPlan ? ['-c', `mcp_servers.kynflow.enabled_tools=${JSON.stringify(KYNFLOW_READONLY_MCP_TOOLS)}`] : []),
       'app-server',
     ];
@@ -692,7 +700,7 @@ export function evaluateAgyPermission(
   const args = asObj(toolCall?.args) ?? asObj(toolCall?.rawInput) ?? {};
   const kind = String(toolCall?.kind ?? '');
 
-  if (name === 'call_mcp_tool' && args.ServerName === 'kynflow') {
+  if (name === 'call_mcp_tool' && isKynflowMcpServer(args.ServerName)) {
     const toolName = String(args.ToolName ?? '');
     if (mode === 'plan') return KYNFLOW_READONLY_MCP_TOOLS.includes(toolName) ? allowResp : rejectResp;
     return allowResp;
@@ -713,6 +721,12 @@ interface AgyActiveTurn {
   sink: WorkerTurnSink;
   aborted: boolean;
   settled: boolean;
+  emittedRealOutput: boolean;
+  transientModelError: boolean;
+  attempt: number;
+  idleTimer?: NodeJS.Timeout;
+  touch: () => void;
+  clearTimer: () => void;
   resolve: (result: { error?: string; aborted?: boolean }) => void;
 }
 
@@ -722,6 +736,11 @@ class AgyAcpWorker {
   private readonly loadedSessions = new Set<string>();
   private readonly sessionState = new Map<string, { model?: string; mode?: string; thoughtLevel?: string }>();
   private activeTurn: AgyActiveTurn | null = null;
+  private readonly turnIdleTimeoutMs: number;
+
+  constructor(opts: { turnIdleTimeoutMs?: number } = {}) {
+    this.turnIdleTimeoutMs = opts.turnIdleTimeoutMs ?? ACP_IDLE_TURN_TIMEOUT_MS;
+  }
 
   get busy(): boolean {
     return this.activeTurn !== null;
@@ -747,6 +766,7 @@ class AgyAcpWorker {
         }
         const turn = this.activeTurn;
         if (turn && !turn.settled) {
+          turn.clearTimer();
           turn.settled = true;
           this.activeTurn = null;
           if (turn.aborted) turn.resolve({ aborted: true });
@@ -773,7 +793,11 @@ class AgyAcpWorker {
 
   private handleServerRequest(client: JsonRpcStdio, id: number | string, method: string, params: Record<string, unknown>) {
     if (method === 'session/request_permission') {
-      const mode = this.activeTurn?.mode ?? 'auto';
+      const turn = this.activeTurn;
+      if (turn && !turn.settled && (typeof params.sessionId !== 'string' || params.sessionId === turn.sessionId)) {
+        turn.touch();
+      }
+      const mode = turn?.mode ?? 'auto';
       client.reply(id, evaluateAgyPermission(mode, params as AcpPermissionParams));
       return;
     }
@@ -784,6 +808,7 @@ class AgyAcpWorker {
     const turn = this.activeTurn;
     if (!turn || turn.settled || method !== 'session/update') return;
     if (typeof params.sessionId === 'string' && params.sessionId !== turn.sessionId) return;
+    turn.touch();
     const update = asObj(params.update);
     if (!update) return;
     const kind = String(update.sessionUpdate ?? '');
@@ -791,16 +816,23 @@ class AgyAcpWorker {
     if (kind === 'agent_message_chunk') {
       const content = asObj(update.content);
       if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        if (!turn.emittedRealOutput && ACP_TRANSIENT_MODEL_CHUNK_RE.test(content.text)) {
+          turn.transientModelError = true;
+          return;
+        }
+        turn.emittedRealOutput = true;
         turn.sink.onChunk({ kind: 'text_delta', text: content.text });
       }
       return;
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
+      turn.emittedRealOutput = true;
       const args = asObj(update.args) ?? asObj(update.rawInput) ?? {};
       const rawName = String(update.name ?? update.title ?? 'tool');
       const isMcp = rawName === 'call_mcp_tool' && typeof args.ToolName === 'string';
-      const name = isMcp ? `${args.ServerName ? `${String(args.ServerName)}.` : ''}${String(args.ToolName)}` : rawName;
+      const serverLabel = isKynflowMcpServer(args.ServerName) ? 'kynflow' : String(args.ServerName ?? '');
+      const name = isMcp ? `${serverLabel ? `${serverLabel}.` : ''}${String(args.ToolName)}` : rawName;
       const input = compactText(isMcp ? args.Arguments : (update.args ?? update.rawInput), 400);
       const id = String(update.toolCallId ?? update.id ?? name);
       const status = String(update.status ?? '');
@@ -872,19 +904,29 @@ class AgyAcpWorker {
     const state = this.sessionState.get(sid) ?? {};
     const acpMode = req.mode === 'plan' ? 'plan' : req.mode === 'acceptEdits' ? 'accept-edits' : 'auto';
     if (state.mode !== acpMode) {
-      await client.rpc('session/set_mode', { sessionId: sid, modeId: acpMode }, 10_000).catch(() => {});
-      state.mode = acpMode;
+      try {
+        await client.rpc('session/set_mode', { sessionId: sid, modeId: acpMode }, 10_000);
+        state.mode = acpMode;
+      } catch {
+        /* retry next turn */
+      }
     }
     if (req.model && state.model !== req.model) {
-      await client.rpc('session/set_model', { sessionId: sid, modelId: req.model }, 10_000).catch(() => {});
-      state.model = req.model;
+      try {
+        await client.rpc('session/set_model', { sessionId: sid, modelId: req.model }, 10_000);
+        state.model = req.model;
+      } catch {
+        /* retry next turn */
+      }
     }
     const modelEncodesEffort = /-(none|low|medium|high|xhigh|max)$/i.test(req.model ?? '');
     if (req.effort && req.effort !== 'default' && !modelEncodesEffort && state.thoughtLevel !== req.effort) {
-      await client
-        .rpc('session/set_config_option', { sessionId: sid, configId: 'thought_level', value: req.effort }, 10_000)
-        .catch(() => {});
-      state.thoughtLevel = req.effort;
+      try {
+        await client.rpc('session/set_config_option', { sessionId: sid, configId: 'thought_level', value: req.effort }, 10_000);
+        state.thoughtLevel = req.effort;
+      } catch {
+        /* retry next turn */
+      }
     }
     this.sessionState.set(sid, state);
 
@@ -898,27 +940,103 @@ class AgyAcpWorker {
       sink,
       aborted: false,
       settled: false,
+      emittedRealOutput: false,
+      transientModelError: false,
+      attempt: 0,
+      clearTimer: () => {
+        if (turn.idleTimer) {
+          clearTimeout(turn.idleTimer);
+          turn.idleTimer = undefined;
+        }
+      },
+      touch: () => {
+        turn.clearTimer();
+        if (turn.settled || this.turnIdleTimeoutMs <= 0) return;
+        turn.idleTimer = setTimeout(() => {
+          if (turn.settled) return;
+          turn.clearTimer();
+          turn.settled = true;
+          if (this.activeTurn === turn) this.activeTurn = null;
+          client.notify('session/cancel', { sessionId: sid });
+          const fallback = setTimeout(() => {
+            if (this.client === client && !this.activeTurn) this.dispose();
+          }, 3000);
+          fallback.unref?.();
+          turn.resolve({ error: 'ACP 会话长时间无响应，已自动取消' });
+        }, this.turnIdleTimeoutMs);
+        turn.idleTimer.unref?.();
+      },
       resolve: resolveDone,
     };
     this.activeTurn = turn;
 
-    client
-      .rpc<{ stopReason?: string }>('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: req.prompt }] }, PROMPT_TIMEOUT_MS)
-      .then((res) => {
-        if (turn.settled) return;
-        turn.settled = true;
-        if (this.activeTurn === turn) this.activeTurn = null;
-        turn.resolve({ aborted: turn.aborted || res?.stopReason === 'cancelled' });
-      })
-      .catch((err) => {
-        if (turn.settled) return;
-        turn.settled = true;
-        if (this.activeTurn === turn) this.activeTurn = null;
-        turn.resolve(turn.aborted ? { aborted: true } : { error: (err as Error).message });
-      });
+    const retryDelayMs = Math.min(1500, Math.max(50, Math.floor(this.turnIdleTimeoutMs / 2)));
+    const runPrompt = (attempt: number) => {
+      turn.attempt = attempt;
+      turn.transientModelError = false;
+      turn.touch();
+      client
+        .rpc<{ stopReason?: string }>('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: req.prompt }] }, 0)
+        .then(async (res) => {
+          if (turn.settled) return;
+          turn.clearTimer();
+          if (turn.transientModelError && !turn.emittedRealOutput) {
+            delete state.model;
+            this.sessionState.set(sid, state);
+            if (attempt === 0 && !turn.aborted) {
+              turn.sink.onChunk({ kind: 'event', text: '模型初始化波动，正在自动重试…' });
+              await new Promise((r) => setTimeout(r, retryDelayMs));
+              if (turn.settled || turn.aborted || !client.alive) {
+                if (!turn.settled) {
+                  turn.settled = true;
+                  if (this.activeTurn === turn) this.activeTurn = null;
+                  turn.resolve({ aborted: turn.aborted, ...(turn.aborted ? {} : { error: '模型初始化失败（代理连接波动），请稍后重试' }) });
+                }
+                return;
+              }
+              if (req.model) {
+                try {
+                  await client.rpc('session/set_model', { sessionId: sid, modelId: req.model }, 10_000);
+                  state.model = req.model;
+                  this.sessionState.set(sid, state);
+                } catch {
+                  /* retry again on next turn */
+                }
+              }
+              if (turn.settled || turn.aborted || !client.alive) {
+                if (!turn.settled) {
+                  turn.settled = true;
+                  if (this.activeTurn === turn) this.activeTurn = null;
+                  turn.resolve({ aborted: turn.aborted, ...(turn.aborted ? {} : { error: '模型初始化失败（代理连接波动），请稍后重试' }) });
+                }
+                return;
+              }
+              runPrompt(1);
+              return;
+            }
+            turn.settled = true;
+            if (this.activeTurn === turn) this.activeTurn = null;
+            turn.resolve({ error: '模型初始化失败（代理连接波动），请稍后重试' });
+            return;
+          }
+          turn.settled = true;
+          if (this.activeTurn === turn) this.activeTurn = null;
+          turn.resolve({ aborted: turn.aborted || res?.stopReason === 'cancelled' });
+        })
+        .catch((err) => {
+          turn.clearTimer();
+          if (turn.settled) return;
+          turn.settled = true;
+          if (this.activeTurn === turn) this.activeTurn = null;
+          turn.resolve(turn.aborted ? { aborted: true } : { error: (err as Error).message });
+        });
+    };
+
+    runPrompt(0);
 
     const abort = async () => {
       if (turn.settled) return;
+      turn.clearTimer();
       turn.aborted = true;
       client.notify('session/cancel', { sessionId: sid });
       await Promise.race([
@@ -926,6 +1044,7 @@ class AgyAcpWorker {
         new Promise<void>((resolve) => {
           const t = setTimeout(() => {
             if (!turn.settled) {
+              turn.clearTimer();
               turn.settled = true;
               if (this.activeTurn === turn) this.activeTurn = null;
               this.dispose();
@@ -942,6 +1061,7 @@ class AgyAcpWorker {
   }
 
   dispose() {
+    this.activeTurn?.clearTimer();
     const old = this.client;
     this.client = null;
     this.readyPromise = null;
@@ -1099,11 +1219,15 @@ class ClaudeStreamWorker {
 
 export class PersistentWorkerPool {
   private readonly codex = new CodexAppServerWorker();
-  private readonly agy = new AgyAcpWorker();
+  private readonly agy: AgyAcpWorker;
   private readonly claude = new ClaudeStreamWorker();
   private readonly disabledAgents = new Set<ExtAgentId>();
   private readonly warming = new Set<ExtAgentId>();
   private idleTimer: NodeJS.Timeout | null = null;
+
+  constructor(opts: { acpTurnIdleTimeoutMs?: number } = {}) {
+    this.agy = new AgyAcpWorker({ turnIdleTimeoutMs: opts.acpTurnIdleTimeoutMs });
+  }
 
   isDisabled(agentId: ExtAgentId): boolean {
     return this.disabledAgents.has(agentId);

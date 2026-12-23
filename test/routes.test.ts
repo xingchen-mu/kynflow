@@ -87,6 +87,28 @@ test('feature routes preserve HTTP behavior and existing data paths', { timeout:
     const mcpDelete = await request('/mcp', 'DELETE');
     assert.equal(mcpDelete.status, 405);
     assert.equal(mcpDelete.headers.get('allow'), 'POST');
+    const mcpToolsRes = await request('/mcp', 'POST', {
+      jsonrpc: '2.0', id: 2, method: 'tools/list', params: {},
+    }, { accept: 'application/json, text/event-stream' });
+    assert.equal(mcpToolsRes.status, 200);
+    const mcpToolsBody = await mcpToolsRes.json() as {
+      result?: { tools?: { name: string; inputSchema?: { properties?: { timeout_seconds?: { maximum?: number } } } }[] };
+    };
+    const waitTool = mcpToolsBody.result?.tools?.find((tool) => tool.name === 'wait_for_items');
+    assert.equal(waitTool?.inputSchema?.properties?.timeout_seconds?.maximum, 50);
+    const hostedInit = await request('/mcp?ext=agy', 'POST', {
+      jsonrpc: '2.0', id: 3, method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'route-test', version: '1' } },
+    }, { accept: 'application/json, text/event-stream' });
+    assert.equal(hostedInit.status, 200);
+    const hostedBody = await hostedInit.json() as { result?: { instructions?: string } };
+    assert.match(hostedBody.result?.instructions ?? '', /automatically watches submitted GPU tasks/);
+    const plainInit = await request('/mcp', 'POST', {
+      jsonrpc: '2.0', id: 4, method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'route-test', version: '1' } },
+    }, { accept: 'application/json, text/event-stream' });
+    const plainBody = await plainInit.json() as { result?: { instructions?: string } };
+    assert.doesNotMatch(plainBody.result?.instructions ?? '', /automatically watches submitted GPU tasks/);
     assert.equal((await request('/api/presence', 'PUT', { projectId: 'test-board', selection: [] })).status, 200);
     // Model downloads: status for anyone, starting them only from this machine and only for known files.
     const install = await (await request('/api/models/install')).json();
